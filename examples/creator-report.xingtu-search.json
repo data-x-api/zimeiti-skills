@@ -1,0 +1,49 @@
+{
+ "capability": "douyin.xingtu.creators.search",
+ "params": {
+  "query": "美妆"
+ },
+ "fetched_at": "2026-11-27",
+ "items": [
+  {
+   "name": "美妆春蚕",
+   "categories": [
+    "时尚"
+   ],
+   "followers": 1927745,
+   "location": "北京市 朝阳区"
+  },
+  {
+   "name": "美妆教主张娜",
+   "categories": [
+    "时尚"
+   ],
+   "followers": 712257,
+   "location": "杭州"
+  },
+  {
+   "name": "美妆酱",
+   "categories": [
+    "时尚"
+   ],
+   "followers": 329778,
+   "location": null
+  },
+  {
+   "name": "美妆一姐",
+   "categories": [
+    "母婴亲子"
+   ],
+   "followers": 869023,
+   "location": "成都"
+  },
+  {
+   "name": "美妆神手红 大大（红哒哒）",
+   "categories": [
+    "时尚"
+   ],
+   "followers": 2463307,
+   "location": "杭州"
+  }
+ ]
+}

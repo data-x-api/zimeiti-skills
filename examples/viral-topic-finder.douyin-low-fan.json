@@ -1,0 +1,44 @@
+{
+ "capability": "douyin.videos.trending",
+ "params": {
+  "board": "low_fan"
+ },
+ "fetched_at": "2026-11-27",
+ "items": [
+  {
+   "text": "又是他 又气又好笑的心腹大患#聊聊师生日常吧 #创作者中心 #创作灵感 #高中 ",
+   "likes": 1126791,
+   "views": 39995061,
+   "author_followers": 64931,
+   "url": "https://www.douyin.com/video/7711932702262804069"
+  },
+  {
+   "text": "【母鸡“被狗咬裂脖子”】脖颈大面积撕裂 #鸡 #母鸡 #动物救治 #我的养宠备忘",
+   "likes": 324006,
+   "views": 39628074,
+   "author_followers": 36354,
+   "url": "https://www.douyin.com/video/7711651908033777330"
+  },
+  {
+   "text": "起开吧你… #狗狗 #不敢骗你养小狗 #养狗 #内容过于真实",
+   "likes": 599706,
+   "views": 18212842,
+   "author_followers": 22614,
+   "url": "https://www.douyin.com/video/7711705049348960143"
+  },
+  {
+   "text": "#厨房不养闲人 #家中打碟 #觉醒吧我的厨艺天赋 #做饭爆炸现场 #厨房炸裂现场",
+   "likes": 190103,
+   "views": 6600057,
+   "author_followers": 1346,
+   "url": "https://www.douyin.com/video/7711749686700744872"
+  },
+  {
+   "text": "小时候做了一个英雄梦",
+   "likes": 334885,
+   "views": 9776983,
+   "author_followers": 3333,
+   "url": "https://www.douyin.com/video/7711232475494747889"
+  }
+ ]
+}

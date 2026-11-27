@@ -1,0 +1,39 @@
+{
+ "capability": "douyin.index.keywords.history",
+ "params": {
+  "keywords": "露营,飞盘"
+ },
+ "fetched_at": "2026-11-27",
+ "items": [
+  {
+   "keyword": "露营",
+   "days": 30,
+   "first": {
+    "date": "2026-10-28T00:00:00Z",
+    "search_index": 686259,
+    "composite_index": 302709
+   },
+   "last": {
+    "date": "2026-11-26T00:00:00Z",
+    "search_index": 590694,
+    "composite_index": 268542
+   },
+   "avg_search_index": 655624
+  },
+  {
+   "keyword": "飞盘",
+   "days": 30,
+   "first": {
+    "date": "2026-10-28T00:00:00Z",
+    "search_index": 23783,
+    "composite_index": 9822
+   },
+   "last": {
+    "date": "2026-11-26T00:00:00Z",
+    "search_index": 34497,
+    "composite_index": 14601
+   },
+   "avg_search_index": 35712
+  }
+ ]
+}
