@@ -1,0 +1,8 @@
+account-videos-to-text	dataxapi-account-videos-to-text	视频转文字	当用户需要把抖音、视频号、小红书、快手某个号的视频批量转成文字稿时使用。每条一个文件，另出索引表和合集；先按时长估好钱再转，失败不扣费。
+comments-sentiment-export	dataxapi-comments-sentiment-export	评论导出	当用户需要导出抖音视频、小红书笔记、公众号文章的评论区并做口碑分析时使用。评论连同回复导出成表格，再归纳夸什么、骂什么、问什么，附原话。
+creator-report	dataxapi-creator-report	达人分析	当用户需要在投放前查抖音星图、小红书蒲公英达人的报价、粉丝画像和近期作品表现时使用。出一份达人报告，含预估 CPM、商单比例和值不值得投的结论。
+keyword-heat-compare	dataxapi-keyword-heat-compare	关键词热度	当用户需要比较几个词在抖音（巨量算数指数）、小红书（蒲公英搜索指数）上的热度时使用。给出逐日走势、近 30 天日均、涨跌和相关词，告诉你该押哪个词。
+viral-topic-finder	dataxapi-viral-topic-finder	爆款选题	当用户需要在小红书、抖音找爆款选题、低粉爆款或热点时使用。按关键词或赛道找最近最火的内容，整理成选题表和 3–5 个可以直接做的选题。
+watch-competitors-weekly	dataxapi-watch-competitors-weekly	竞品监控	当用户需要每周盯一批公众号、视频号、抖音、小红书同行账号发了什么时使用。和上一期比新增了哪些、互动最高的是哪几条，出一份竞品周报。
+wechat-history-export	dataxapi-wechat-history-export	公众号历史文章	当用户需要导出某个公众号的全部历史文章时使用。从最新一篇翻到最早一篇，标题、摘要、发布时间、链接、封面存成 CSV，Excel 直接打开，可选补阅读数和正文。
+wechat-latest-reads	dataxapi-wechat-latest-reads	公众号阅读数	当用户需要查一个或一批公众号最新文章的阅读数时使用。每篇的阅读、点赞、在看、转发、收藏、评论排成表格，可导出 Excel。
