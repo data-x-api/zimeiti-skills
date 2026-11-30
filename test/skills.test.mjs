@@ -1,7 +1,8 @@
 // 不联网的检查：node --test
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync, existsSync, statSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
@@ -45,6 +46,70 @@ test("脚本语法正确", () => {
     if (!existsSync(dir)) continue;
     for (const file of readdirSync(dir).filter((f) => f.endsWith(".mjs"))) {
       assert.equal(spawnSync(process.execPath, ["--check", join(dir, file)]).status, 0, `${name}/${file}`);
+    }
+  }
+});
+
+// A stand-in for the command line: prices are free to read, `balance` says whether there is a key, and every `call`
+// is written down (and refused), so a test sees whether anything that could be charged was asked for.
+const SCRIPTS = {
+  "account-videos-to-text": ["transcribe.mjs", "--platform", "douyin", "--id", "someone"],
+  "comments-sentiment-export": ["comments.mjs", "--platform", "douyin", "--posts", "1234567890"],
+  "watch-competitors-weekly": ["watch.mjs", "--dir", "watch"],
+  "wechat-history-export": ["export.mjs", "--id", "gh_000000000000", "--name", "test"],
+  "wechat-latest-reads": ["latest.mjs", "--ids", "gh_000000000000:test"],
+};
+function ran(name, { balance, plan }) {
+  const dir = mkdtempSync(join(tmpdir(), "zimeiti-"));
+  const work = join(dir, "work");
+  mkdirSync(join(dir, "bin"));
+  mkdirSync(join(work, "watch"), { recursive: true });
+  writeFileSync(join(work, "watch", "watchlist.json"), JSON.stringify({ accounts: [{ platform: "douyin", id: "someone", name: "test" }] }));
+  const all = () => files(work).sort();
+  const before = all();
+  const cli = join(dir, "bin", "dataxapi");
+  const calls = join(dir, "calls");
+  const said = { "no key": "no API key: set DATAXAPI_API_KEY", offline: "cannot reach the service" }[balance];
+  writeFileSync(cli, [
+    `#!${process.execPath}`,
+    `const { appendFileSync } = require("node:fs");`,
+    `const [what, capability] = process.argv.slice(2);`,
+    `if (what === "show") console.log(JSON.stringify({ capability: { pricing: { price: "0.02", max_charge: "0.02" } } }));`,
+    `if (what === "balance") { ${said ? `console.error(${JSON.stringify(said)}); process.exit(2);` : `console.log("$1.00");`} }`,
+    `if (what === "call") { appendFileSync(${JSON.stringify(calls)}, capability + " "); console.error("Error invalid_params: refused by the test"); process.exit(2); }`,
+  ].join("\n"));
+  chmodSync(cli, 0o755);
+  const [script, ...args] = SCRIPTS[name];
+  const done = spawnSync(process.execPath, [join(ROOT, "skills", name, "scripts", script), ...args, ...(plan ? ["--plan"] : [])], {
+    cwd: work, encoding: "utf8", timeout: 60_000, env: { PATH: `${join(dir, "bin")}:${process.env.PATH}`, HOME: dir },
+  });
+  return { ...done, calls: existsSync(calls) ? readFileSync(calls, "utf8").trim().split(" ") : [], made: all().filter((file) => !before.includes(file)) };
+}
+
+test("没有 Key：说清怎么开始，不调接口、不写文件", () => {
+  assert.deepEqual(SKILLS.filter((name) => existsSync(join(ROOT, "skills", name, "scripts"))).sort(), Object.keys(SCRIPTS).sort());
+  for (const name of Object.keys(SCRIPTS)) {
+    for (const plan of [true, false]) {
+      const got = ran(name, { balance: "no key", plan });
+      assert.equal(got.status, plan ? 0 : 2, `${name}: ${got.stderr}`);
+      assert.match(got.stdout, /\$0\.\d+/, `${name} 没有价格`);
+      assert.match(got.stdout, /没有扣费/, name);
+      assert.match(got.stdout, /npx dataxapi login/, name);
+      assert.match(got.stdout, new RegExp(`https://dataxapi\\.com/zh/signin/\\?ref=skill\\.${name}\\n`), name);
+      const example = got.stdout.match(/zimeiti-skills\/blob\/main\/(examples\/\S+)/)?.[1];
+      assert.ok(example && existsSync(join(ROOT, example)), `${name} 的样例不存在：${example}`);
+      assert.deepEqual(got.calls, [], name);
+      assert.deepEqual(got.made, [], name);
+    }
+  }
+});
+
+test("有 Key，或者没连上：照常去取数，不讲怎么注册", () => {
+  for (const name of Object.keys(SCRIPTS)) {
+    for (const balance of ["key", "offline"]) {
+      const got = ran(name, { balance, plan: false });
+      assert.ok(got.calls.length > 0, `${name}（${balance}）没有调接口：${got.stdout}${got.stderr}`);
+      assert.doesNotMatch(got.stdout, /还没有接上 DataXAPI/, name);
     }
   }
 });
