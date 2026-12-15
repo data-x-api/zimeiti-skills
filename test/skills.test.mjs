@@ -2,14 +2,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const SKILLS = readdirSync(join(ROOT, "skills")).filter((name) => statSync(join(ROOT, "skills", name)).isDirectory());
-const NEVER = /tikhub|scrapecreators|scrape creators|rnote\.dev|twitterapi\.io|justoneapi|just one api|极致了|okdata|socialdatax|上游|供应商|转售|退款|refund|失败率|\bsuppliers?\b/i;
+const NEVER = /上游|供应商|转售|退款|refund|失败率|\bsuppliers?\b/i;
+// 不能出现的名字不放进仓库：读 DATAXAPI_PUBLIC_WORDS 指的文件，没设就读 ~/.config/dataxapi/public-words.txt，每行一个正则；都没有就跳过这项检查。
+const NAMES_FILE = process.env.DATAXAPI_PUBLIC_WORDS || join(homedir(), ".config", "dataxapi", "public-words.txt");
+const NAMES = existsSync(NAMES_FILE) ? readFileSync(NAMES_FILE, "utf8").split("\n").map((line) => line.trim()).filter((line) => line && !line.startsWith("#")) : [];
 const files = (dir) => readdirSync(dir).flatMap((name) => (statSync(join(dir, name)).isDirectory() ? files(join(dir, name)) : [join(dir, name)]));
 
 test("每个技能都有 SKILL.md，名字和目录一致，有中文描述", () => {
@@ -34,10 +37,15 @@ test("调用都带 skill.<名字> 来源，官网链接都带 ref", () => {
   for (const link of readFileSync(join(ROOT, "README.md"), "utf8").matchAll(/https:\/\/dataxapi\.com\/[^\s)"`>]*/g)) assert.match(link[0], /[?&]ref=gh-zimeiti-skills/);
 });
 
+const publicFiles = () => files(ROOT).filter((path) => !path.includes(`${join(ROOT, ".git")}`) && !path.endsWith(".test.mjs"));
+
 test("公开文字里没有不该出现的词", () => {
-  for (const file of files(ROOT).filter((path) => !path.includes(`${join(ROOT, ".git")}`) && !path.endsWith(".test.mjs"))) {
-    assert.doesNotMatch(readFileSync(file, "utf8"), NEVER, file);
-  }
+  for (const file of publicFiles()) assert.doesNotMatch(readFileSync(file, "utf8"), NEVER, file);
+});
+
+test("公开文字里没有不该出现的名字", { skip: NAMES.length === 0 && `跳过名字检查：${NAMES_FILE} 不存在或是空的（可设 DATAXAPI_PUBLIC_WORDS）` }, () => {
+  const pattern = new RegExp(NAMES.map((name) => `(?:${name})`).join("|"), "i");
+  for (const file of publicFiles()) assert.doesNotMatch(readFileSync(file, "utf8"), pattern, file);
 });
 
 test("脚本语法正确", () => {
