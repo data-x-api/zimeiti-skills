@@ -5,7 +5,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { homedir, tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { createServer } from "node:http";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const SKILLS = readdirSync(join(ROOT, "skills")).filter((name) => statSync(join(ROOT, "skills", name)).isDirectory());
@@ -60,10 +61,12 @@ test("脚本语法正确", () => {
 
 // A stand-in for the command line: prices are free to read, `balance` says whether there is a key, and every `call`
 // is written down (and refused), so a test sees whether anything that could be charged was asked for.
+const PYTHON = {
+  "account-videos-to-text": ["transcripts.py", "--plan", "https://www.douyin.com/video/7722296509961620770"],
+  "watch-competitors-weekly": ["monitor.py", "plan", "--list", "watchlist.txt"],
+};
 const SCRIPTS = {
-  "account-videos-to-text": ["transcribe.mjs", "--platform", "douyin", "--id", "someone"],
   "comments-sentiment-export": ["comments.mjs", "--platform", "douyin", "--posts", "1234567890"],
-  "watch-competitors-weekly": ["watch.mjs", "--dir", "watch"],
   "wechat-history-export": ["export.mjs", "--id", "gh_000000000000", "--name", "test"],
   "wechat-latest-reads": ["latest.mjs", "--ids", "gh_000000000000:test"],
 };
@@ -71,8 +74,7 @@ function ran(name, { balance, plan }) {
   const dir = mkdtempSync(join(tmpdir(), "zimeiti-"));
   const work = join(dir, "work");
   mkdirSync(join(dir, "bin"));
-  mkdirSync(join(work, "watch"), { recursive: true });
-  writeFileSync(join(work, "watch", "watchlist.json"), JSON.stringify({ accounts: [{ platform: "douyin", id: "someone", name: "test" }] }));
+  mkdirSync(work);
   const all = () => files(work).sort();
   const before = all();
   const cli = join(dir, "bin", "dataxapi");
@@ -95,7 +97,7 @@ function ran(name, { balance, plan }) {
 }
 
 test("没有 Key：说清怎么开始，不调接口、不写文件", () => {
-  assert.deepEqual(SKILLS.filter((name) => existsSync(join(ROOT, "skills", name, "scripts"))).sort(), Object.keys(SCRIPTS).sort());
+  assert.deepEqual(SKILLS.filter((name) => existsSync(join(ROOT, "skills", name, "scripts"))).sort(), [...Object.keys(SCRIPTS), ...Object.keys(PYTHON)].sort());
   for (const name of Object.keys(SCRIPTS)) {
     for (const plan of [true, false]) {
       const got = ran(name, { balance: "no key", plan });
@@ -119,5 +121,39 @@ test("有 Key，或者没连上：照常去取数，不讲怎么注册", () => {
       assert.ok(got.calls.length > 0, `${name}（${balance}）没有调接口：${got.stdout}${got.stderr}`);
       assert.doesNotMatch(got.stdout, /还没有接上 DataXAPI/, name);
     }
+  }
+});
+
+// The two tools in Python read prices themselves: a stand-in service that knows only the price list writes down what it is asked.
+test("Python 的两个：没有 Key 也能报价，写着怎么拿 Key，只读价格", async () => {
+  const pricing = { price: "0.02", max_charge: "0.02", per_minute: "0.0038" };
+  const asked = [];
+  const server = createServer((request, response) => {
+    asked.push(request.url);
+    const one = request.url.match(/^\/v1\/catalog\/capabilities\/([\w.]+)$/)?.[1];
+    const ids = ["xiaohongshu.notes.search", "xiaohongshu.users.notes.list", "xiaohongshu.notes.get", "xiaohongshu.users.search", "xiaohongshu.users.get", "douyin.users.videos.list", "douyin.videos.search", "douyin.videos.get", "douyin.videos.metrics", "douyin.users.search", "douyin.users.get", "wechat.posts.search", "wechat.accounts.search", "wechat_mp.accounts.articles.list", "wechat_mp.articles.get", "wechat_mp.articles.metrics"];
+    response.setHeader("Content-Type", "application/json");
+    response.end(JSON.stringify({ code: "ok", data: one ? { capability: { id: one, pricing } } : { capabilities: ids.map((id) => ({ id, pricing })) } }));
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  try {
+    for (const [name, [script, ...args]] of Object.entries(PYTHON)) {
+      const work = mkdtempSync(join(tmpdir(), "zimeiti-"));
+      writeFileSync(join(work, "watchlist.txt"), "[抖音 账号]\nhttps://www.douyin.com/user/MS4wLjABAAAAx\n");
+      const env = { PATH: process.env.PATH, HOME: work, no_proxy: "127.0.0.1", PYTHONDONTWRITEBYTECODE: "1", PYTHONIOENCODING: "utf-8", DATAXAPI_API_BASE: `http://127.0.0.1:${server.address().port}` };
+      const got = await new Promise((done) => {
+        const child = spawn("python3", [join(ROOT, "skills", name, "scripts", script), ...args], { cwd: work, env });
+        let said = "";
+        child.stdout.on("data", (chunk) => (said += chunk));
+        child.stderr.on("data", (chunk) => (said += chunk));
+        child.on("close", (status) => done({ status, said }));
+      });
+      assert.equal(got.status, 0, `${name}: ${got.said}`);
+      assert.match(got.said, /最多.*\$0\.0/, name);
+      assert.match(got.said, new RegExp(`https://dataxapi\\.com/zh/signin/\\?ref=skill\\.${name}`), name);
+    }
+    assert.ok(asked.length > 0 && asked.every((url) => url.startsWith("/v1/catalog")), asked.join("\n"));
+  } finally {
+    server.close();
   }
 });

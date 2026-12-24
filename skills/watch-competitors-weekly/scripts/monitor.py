@@ -1,0 +1,1145 @@
+#!/usr/bin/env python3
+"""每天看同行在小红书、抖音、公众号上有什么变化。只用 Python 自带模块，3.9 以上。
+
+    python3 monitor.py plan    先看这次最多花多少，不花钱
+    python3 monitor.py run     查一次，写日报，推送
+    python3 monitor.py push    只把没推成功的日报再推一次，不花钱
+
+名单和设置在 watchlist.txt，Key 和群机器人地址放环境变量或同目录的 .env。
+历史在 data/monitor.db，日报和表格在 data/reports/。
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import csv
+import hashlib
+import hmac
+import io
+import json
+import os
+import re
+import sqlite3
+import sys
+import threading
+import time
+import unicodedata
+import uuid
+from concurrent.futures import ThreadPoolExecutor, wait
+from datetime import datetime
+from decimal import Decimal
+from http.client import HTTPException
+from itertools import groupby
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import quote_plus, urlencode
+from urllib.request import Request, urlopen
+
+# 加一个平台，只加这样一段。值是接口编号；"搜索" 后面是固定参数，写几份就查几遍，合起来去重。
+PLATFORMS = {
+    "小红书": {
+        "搜索": ("xiaohongshu.notes.search", {"sort": "latest", "published_within": "week"}),
+        "账号作品": "xiaohongshu.users.notes.list",
+        "名字找账号": "xiaohongshu.users.search",
+        "链接找账号": "xiaohongshu.users.get",
+        "账号编号": r"(?:^|/user/profile/)([0-9a-f]{24})\b",
+        "主页": "https://www.xiaohongshu.com/user/profile/{}",
+        "认号": ("主页链接", "小红书号"),  # 名字对不上时让人贴什么；平台上的号叫什么
+        "作品编号": r"(?:^|/explore/|/item/)([0-9a-f]{24})\b",
+        "作品详情": "xiaohongshu.notes.get",
+        "作品数字": "xiaohongshu.notes.get",
+        "重点补": ("xiaohongshu.notes.get", "url"),  # 账号列表不带能打开的链接，标了重点的补一次
+    },
+    "抖音": {
+        # 近一天和近一周给的结果不完全一样，两遍合起来更全
+        "搜索": ("douyin.videos.search", {"sort": "latest", "published_within": "day"}, {"sort": "latest", "published_within": "week"}),
+        "账号作品": "douyin.users.videos.list",
+        "名字找账号": "douyin.users.search",
+        "链接找账号": "douyin.users.get",
+        "账号编号": r"(?:^|/user/)(MS4w[\w.-]+)",
+        "主页": "https://www.douyin.com/user/{}",
+        "认号": ("主页链接", "抖音号"),
+        "作品编号": r"(?:^|/video/|/note/|modal_id=)(\d{15,20})\b",
+        "作品详情": "douyin.videos.get",
+        "作品数字": "douyin.videos.metrics",
+    },
+    "公众号": {
+        "搜索": ("wechat.posts.search", {"type": "article", "sort": "latest", "published_within": "week"}),
+        "账号作品": "wechat_mp.accounts.articles.list",
+        "名字找账号": "wechat.accounts.search",
+        "链接找账号": "wechat_mp.articles.get",  # 贴这个号任意一篇文章的链接
+        "账号编号": r"^(gh_\w+)",
+        "认号": ("这个号任意一篇文章的链接", "微信号"),
+        "作品编号": r"(?!)",  # 文章只按链接查，编号由返回里来
+        "作品详情": "wechat_mp.articles.get",
+        "作品数字": "wechat_mp.articles.metrics",
+        "作品按链接": True,
+        "重点补": ("wechat_mp.articles.metrics", "views"),  # 列表不带阅读数，标了重点的满 24 小时补一次
+    },
+}
+MODES = ("关键词", "账号", "作品")
+SETTINGS = {
+    "每次最多花": 0.5, "每月最多花": 10.0, "关键词最多翻几页": 3, "账号最多翻几页": 10, "几小时内不重查": 6.0,
+    "涨得快至少涨": 100, "涨得快至少涨百分之": 50.0, "公众号阅读数等几小时": 24.0, "重点词": "",
+}
+METRICS = {"likes": "赞", "comments": "评", "favorites": "藏", "shares": "转", "views": "播放"}
+
+BASE = os.environ.get("DATAXAPI_API_BASE", "https://api.dataxapi.com").rstrip("/") + "/v1/"
+SOURCE = "skill.watch-competitors-weekly"
+SIGN_UP = f"https://dataxapi.com/zh/signin/?ref={SOURCE}"
+KEYS_PAGE = f"https://dataxapi.com/zh/console/keys/?ref={SOURCE}"
+HOUR, DAY = 3600, 86400
+ASK = "还没换成编号"
+GONE = ("not_found", "invalid_params")  # 再查也一样的回答
+KEEP = 23 * HOUR  # 同一个编号 24 小时内重发不会再扣费；留一小时余量，过了就不再重发
+OVERLAP = {"账号": DAY, "关键词": 2 * HOUR}  # 翻到上次查完的时间，再往前多看这么久
+RESUME = HOUR / 2  # 断了半小时以内重跑，接着那一趟；再久就算新的一趟，从最新一条看起
+WORKERS = 4  # 最多同时查几个对象；账户允许的更少就按账户的来
+
+SCHEMA = """
+create table if not exists runs(id integer primary key, started real, state text, file text, push text);
+create table if not exists names(platform text, mode text, line text, ref text, name text, who text, note text, run int, primary key(platform, mode, line));
+create table if not exists looked(obj text, id text, primary key(obj, id));
+create table if not exists objects(obj text primary key, name text, base real, line real, start real, cursor text, flaw text,
+    done real, tried real default 0, misses int default 0);
+create table if not exists calls(key text primary key, run int, month text, target text, endpoint text, params text,
+    reserve text, state text, charged text, sent real);
+create table if not exists posts(platform text, id text, title text, author text, url text, published real, kind text, run int,
+    seen int, focus int default 0, extra int default 0, primary key(platform, id));
+create table if not exists hits(obj text, platform text, id text, primary key(obj, id));
+create index if not exists hits_by_post on hits(platform, id);
+create table if not exists titles(platform text, id text, source text, title text, primary key(platform, id, source));
+create table if not exists changes(run int, platform text, id text, old text, new text, primary key(run, platform, id));
+create table if not exists stats(platform text, id text, run int, at real, likes int, comments int, favorites int, shares int, views int,
+    primary key(platform, id, run));
+create table if not exists checks(run int, obj text, pages int default 0, items int default 0, status text, why text, primary key(run, obj));
+create table if not exists pushes(run int, channel text, state text, primary key(run, channel));
+"""
+
+
+class Stop(Exception):
+    """整次停下：Key、余额、上限、网络。"""
+
+    def __init__(self, message, charged=0):
+        super().__init__(message)
+        self.charged = charged
+
+
+class Miss(Exception):
+    """这一个没取到。charged 是扣了多少，None 是还不知道。"""
+
+    def __init__(self, message, code=None, charged=0):
+        super().__init__(message)
+        self.code, self.charged = code, charged
+
+
+def now():
+    return time.time()
+
+
+def stamp(value):
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, ValueError):
+        return None
+
+
+def clock(at, form="%m-%d %H:%M"):
+    return datetime.fromtimestamp(at).strftime(form) if at else "时间不明"
+
+
+def usd(value):
+    return f"${Decimal(value).quantize(Decimal('0.0001')).normalize():f}"
+
+
+def clean(value, size=80):
+    """平台上的文字当数据用：去掉换行和会被群里当成格式、@人的符号。"""
+    value = re.sub(r"\s+", " ", str(value or "")).strip().translate(str.maketrans("[]<>*`|", "【】＜＞＊＇｜"))
+    return value if len(value) <= size else value[: size - 1] + "…"
+
+
+def bare(value):
+    """比标题用：只留字和数字，空格、标点、表情不算改。"""
+    return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", value or "")).lower()
+
+
+def http(url, headers=None, data=None, timeout=120):
+    try:
+        with urlopen(Request(url, data=data, headers=headers or {}), timeout=timeout) as response:
+            return response.status, response.read()
+    except HTTPError as error:
+        with error:
+            return error.code, error.read()
+
+
+def split(obj):
+    return obj.split("|", 2)
+
+
+def is_link(line):
+    return "://" in line or ".com/" in line
+
+
+def read_list(path):
+    """名单：[设置] 里是 名字 = 值；[平台 盯法] 下面一行一个。返回 (设置, [(平台, 盯法, 那一行, 是否重点)])。"""
+    if not path.exists():
+        sys.exit(f"还没有名单 {path.name}。从 examples/ 里复制一份改：cp examples/xiaohongshu.txt {path.name}")
+    raw = path.read_bytes()
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("gb18030")  # Windows 记事本的老编码
+    settings, rows, section = dict(SETTINGS), {}, None
+    for number, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        head = re.fullmatch(r"[\[【]\s*(\S+?)\s*(关键词|账号|作品)?\s*[\]】]", line)
+        if head:
+            section = head.groups()
+            if section != ("设置", None) and (section[0] not in PLATFORMS or not section[1]):
+                sys.exit(f"名单第 {number} 行看不懂：{line}。能写 [设置]，或 [{'/'.join(PLATFORMS)} {'/'.join(MODES)}]，比如 [小红书 关键词]")
+        elif section is None:
+            sys.exit(f"名单第 {number} 行前面少了一行 [平台 盯法]，比如 [小红书 关键词]")
+        elif section[0] == "设置":
+            name, _, value = (part.strip() for part in line.partition("="))
+            if name not in SETTINGS:
+                sys.exit(f"名单第 {number} 行没有这个设置：{name}。能写的有：{'、'.join(SETTINGS)}")
+            try:
+                settings[name] = value if name == "重点词" else type(SETTINGS[name])(value)
+                if name != "重点词" and not 0 <= settings[name] < float("inf"):
+                    raise ValueError
+            except ValueError:
+                sys.exit(f"名单第 {number} 行，{name} 要填数字，现在是：{value}")
+        else:
+            focus = re.search(r"\s*[\[【]重点[\]】]$", line)
+            line = line[: focus.start()] if focus else line
+            rows[(*section, line)] = bool(focus) or rows.get((*section, line), False)
+    if not rows:
+        sys.exit("名单里还没有要盯的对象")
+    settings["重点词"] = [word for word in re.split(r"[,，、\s]+", settings["重点词"]) if word]
+    return settings, [(*key, focus) for key, focus in rows.items()]
+
+
+class Monitor:
+    def __init__(self, path, again=False):
+        self.settings, self.rows = read_list(path)
+        self.again, self.run, self.started, self.stopped, self.prices, self.notes = again, None, None, None, {}, {}
+        self.turn, self.workers = threading.Lock(), 1
+        self.data = path.parent / "data"
+        (self.data / "reports").mkdir(parents=True, exist_ok=True)
+        self.lock = sqlite3.connect(self.data / "lock.db", timeout=0)  # 程序一退出，锁自动放开
+        try:
+            self.lock.execute("begin exclusive")
+        except sqlite3.OperationalError:
+            self.lock.close()
+            sys.exit("另一次运行还没结束，等它跑完再来")
+        self.db = sqlite3.connect(self.data / "monitor.db", check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript(SCHEMA)
+
+    def close(self):
+        self.db.close()
+        self.lock.close()
+
+    def all(self, sql, *values):
+        return self.db.execute(sql, values).fetchall()
+
+    def one(self, sql, *values):
+        return self.db.execute(sql, values).fetchone()
+
+    # ---- 花钱的请求 ----------------------------------------------------------
+
+    def free(self, path):
+        """不收费的查询：价格、余额、一次调用的记录。"""
+        for pause in (1, 3, 0):
+            try:
+                status, raw = http(BASE + path, self.headers(), timeout=60)
+                return status, json.loads(raw)
+            except (OSError, ValueError, HTTPException) as error:
+                why = error
+                time.sleep(pause)
+        if "CERTIFICATE_VERIFY_FAILED" in str(why):
+            raise Stop("这台电脑的 Python 没装根证书。Mac 上双击“应用程序/Python 3.x/Install Certificates.command”，再跑一次")
+        raise Stop("连不上 DataXAPI，检查一下网络。没花钱，恢复后再跑一次就行")
+
+    def headers(self):
+        return {"Authorization": "Bearer " + os.environ.get("DATAXAPI_API_KEY", ""), "User-Agent": SOURCE, "X-Source": SOURCE}
+
+    def load_prices(self):
+        status, body = self.free("catalog/capabilities")
+        try:
+            self.prices = {c["id"]: Decimal(c["pricing"]["max_charge"]) for c in body["data"]["capabilities"] if c.get("pricing")}
+        except (KeyError, TypeError):
+            raise Stop("没读到价格目录，先不查。没花钱，过一会儿再跑")
+
+    def price(self, endpoint):
+        if endpoint not in self.prices:
+            raise Miss("价格目录里现在没有这个接口，先不查")
+        return self.prices[endpoint]
+
+    def spent(self, column, value, but=""):
+        """已扣的，加上还没收到回答、按最多算的。"""
+        return sum((Decimal(r["charged"] or r["reserve"]) for r in self.all(f"select * from calls where {column}=? and key<>?", value, but)), Decimal(0))
+
+    def waiting(self, target):
+        return self.one("select * from calls where target=? and state='sent'", target)
+
+    def buy(self, target, endpoint, params, apply):
+        """唯一花钱的地方。编号先存盘再发；上次没等到回答的，先用原来的编号取回来。
+        扣费和数据在同一个事务里存，所以断在哪一步，重跑都接得上。"""
+        call = self.waiting(target)
+        if call and now() - call["sent"] > KEEP:
+            with self.db:
+                self.db.execute("update calls set run=? where key=?", (self.run, call["key"]))
+                self.settle(call["key"], "lost", call["reserve"])
+            call = None
+        unsure = call is not None  # 上次发过，没等到回答
+        if not call:
+            call = {"key": str(uuid.uuid4()), "run": self.run, "month": clock(now(), "%Y-%m"), "target": target, "endpoint": endpoint,
+                    "params": json.dumps(params, ensure_ascii=False), "reserve": str(self.price(endpoint)), "state": "sent", "charged": None, "sent": now()}
+        call = {**dict(call), "run": self.run}
+        for column, name in (("run", "每次最多花"), ("month", "每月最多花")):
+            limit = Decimal(str(self.settings[name]))
+            if self.spent(column, call[column], call["key"]) + Decimal(call["reserve"]) > limit:
+                raise Stop(f"到了你设的“{name}”{usd(limit)}。想多查，把名单里的“{name}”调大再跑，查完的不重查，没查完的从最新一条看起")
+        with self.db:
+            self.db.execute("insert or replace into calls values(:key,:run,:month,:target,:endpoint,:params,:reserve,:state,:charged,:sent)", call)
+        try:
+            self.turn.release()  # 等回答的时候让别的对象先走；读写历史都在锁里
+            try:
+                body, charged = self.send(call, unsure)
+            finally:
+                self.turn.acquire()
+        except (Miss, Stop) as error:
+            if error.charged is not None:  # None：扣没扣还不知道，编号留着下次取回
+                with self.db:
+                    self.settle(call["key"], "failed", error.charged)
+            raise
+        with self.db:
+            self.settle(call["key"], "done", charged)
+            apply(call, body)
+
+    def seen_in(self, call, body):
+        """这份回答是哪一趟看到的。以前发出、现在才取回的旧回答，算发出那一趟的，不能当成刚看的。"""
+        if call["sent"] >= self.started or not body["meta"].get("replayed"):
+            return self.run
+        return self.one("select max(id) n from runs where started<=?", call["sent"])["n"]
+
+    def settle(self, key, state, charged):
+        self.db.execute("update calls set state=?, charged=? where key=?", (state, str(charged), key))
+
+    def send(self, call, unsure):
+        """返回 (回答, 扣了多少)。unsure：这个编号有过没等到回答的时候，之后说“没扣费”的临时报错不算数，要等到它自己的结果。"""
+        url = BASE + call["endpoint"].replace(".", "/") + "?" + urlencode(json.loads(call["params"]))
+        headers = {**self.headers(), "Idempotency-Key": call["key"], "X-Max-Price": call["reserve"]}
+        for left in (3, 2, 1, 0):
+            try:
+                body = json.loads(http(url, headers)[1])
+                code = body["code"]
+            except (OSError, ValueError, HTTPException, KeyError, TypeError):  # 断线、没收全、网关报错：扣没扣不知道，只能用原编号再要
+                body, code = {}, None
+            if code == "ok":
+                return self.receipt(body, call)
+            retry, charged = body.get("retry", "same_key"), body.get("charged")
+            unsure = unsure or charged is None
+            charged = None if unsure and retry != "no" else Decimal(str(body.get("amount") or call["reserve"])) if charged else 0
+            stop = {
+                "unauthorized": f"Key 不对，或者已经停用、过期。到这里看一下，再重新设 DATAXAPI_API_KEY：{KEYS_PAGE}",
+                "account_suspended": "这个 DataXAPI 账户已停用，写信到 support@dataxapi.com 问一下",
+                "insufficient_balance": f"余额不够了。充值后再跑一次，查完的不重查：{body.get('top_up_url') or KEYS_PAGE}",
+                "key_budget_exceeded": f"这把 Key 自己的花费上限到了。到这里调：{KEYS_PAGE}",
+                "cost_cap_exceeded": "这个账户今天的额度用完了，明天再跑",
+            }.get(code)
+            if stop:
+                raise Stop(stop, None if unsure else charged)
+            if left and retry in ("yes", "once", "same_key") and not (retry == "once" and left < 3) and code != "uncharged_cost_limit":
+                time.sleep(min(float(body.get("retry_after_seconds") or 3), 60))
+                continue
+            if charged is None:
+                raise Miss("没等到回答。编号已经存好，下次先用它取回，不会多扣", "no_answer", None)
+            raise Miss({"not_found": "查不到：不存在、设为私密或已经删了", "invalid_params": "编号或链接不对",
+                        "max_price_exceeded": "这次要花的比目录价多，没查。账号要贴主页链接，不能贴作品链接"}.get(code) or body.get("message_zh") or code, code, charged)
+
+    def receipt(self, body, call):
+        """这次扣了多少。重发取回来的写的是 0，要按请求号查当时扣的。"""
+        try:
+            data = body["data"]
+            charged = Decimal(str(body["meta"]["billing"]["amount"]))
+            whole = isinstance(data.get("item"), dict) or (isinstance(body["page"]["has_more"], bool) and all(isinstance(i, dict) for i in data["items"]))
+        except (KeyError, TypeError, AttributeError, ArithmeticError):
+            raise Miss("返回的内容不完整", "incomplete", Decimal(call["reserve"]))
+        if body["meta"].get("replayed"):
+            try:
+                charged = Decimal(str(self.free(f"calls/{body['request_id']}")[1]["data"]["charged"]))
+            except (Stop, KeyError, TypeError, ArithmeticError):
+                raise Miss("取回来了，但没查到当时扣了多少，下次再取，不会多扣", "no_answer", None)
+        if not whole:
+            raise Miss("返回的内容不完整", "incomplete", charged)
+        return body, charged
+
+    # ---- 名单里的一行 → 编号 -------------------------------------------------
+
+    def resolve(self, platform, mode, line):
+        """不花钱：返回 (编号, 名字)；还不知道编号时返回 (None, 为什么)。"""
+        if mode == "关键词":
+            return line, line
+        found = re.match(r"编号[:：]\s*(\S+)\s*([^｜]*)", line)
+        if found and mode == "账号":
+            return found[1], found[2].strip()
+        found = re.search(PLATFORMS[platform][mode + "编号"], line)
+        if found:
+            return found[1], line[found.end():].strip() if found.start() == 0 else ""
+        known = self.one("select * from names where platform=? and mode=? and line=?", platform, mode, line)
+        if known and known["ref"]:
+            return known["ref"], known["name"]
+        if mode == "作品" and not is_link(line):
+            return None, "这一行要填作品的链接、分享文案或编号"
+        return None, self.notes.get((platform, mode, line)) or (known["note"] if known and (not self.again or known["run"] == self.run) else ASK)
+
+    def look_up(self, platform, mode, line):
+        """花一次钱把链接或名字换成编号，存下来以后不再查。名字对不上唯一一个就列出来让人选，不猜。"""
+        spec, link = PLATFORMS[platform], is_link(line)
+
+        def save(ref=None, name="", who="", note=None):
+            self.db.execute("insert or replace into names values(?,?,?,?,?,?,?,?)", (platform, mode, line, ref, name, who, note, self.run))
+            self.notes[platform, mode, line] = note
+
+        def about(i):
+            ext, fans = i.get("ext") or {}, (i.get("metrics") or {}).get("followers")
+            parts = [{True: "【有认证】", False: "没认证"}.get(i.get("verified")), ext.get("owner_name") and f"主体 {clean(ext['owner_name'], 40)}", clean(i.get("bio"), 40),
+                     fans and f"粉丝 {fans}", i.get("username") and f"{spec['认号'][1]} {i['username']}", i.get("url")]
+            return "｜".join(p for p in parts if p)
+
+        def apply(call, body):
+            if link:
+                item = body["data"]["item"]
+                who = item if mode == "作品" or call["endpoint"].endswith("users.get") else item.get("author") or {}
+                if not who.get("id"):
+                    save(note="这个链接里没读到编号，换一个链接")
+                    return
+                save(who["id"], who.get("name") or "", about(who) if mode == "账号" else "")
+                if mode == "作品":
+                    self.see_work(platform, who["id"], item, call, body)
+                return
+            found = {}
+            for i in body["data"]["items"]:
+                found.setdefault(i.get("id"), i)
+            items = [i for ref, i in found.items() if ref]
+            same = [i for i in items if (i.get("name") or "").strip().casefold() == line.casefold()]
+            proved = [i for i in same if i.get("verified")]
+            # 排第一、名字一样，而且只有它叫这个名字，或同名的里面只有它有认证，才算认准
+            if same and same[0] is items[0] and (len(same) == 1 or (len(proved) == 1 and proved[0] is items[0])):
+                save(items[0]["id"], items[0]["name"], about(items[0]))
+                return
+            note = f"搜到 {len(items)} 个号，拿不准是哪个。最省事：把名单里这一行换成{spec['认号'][0]}。或者从下面挑一个，整行贴过去换掉它："
+            for i in items[:6] + [i for i in items[6:] if i in proved]:
+                note += f"\n    编号:{i['id']} {clean(i.get('name'), 30)}" + "｜" * bool(about(i)) + about(i)
+            save(note=note if items else f"没搜到这个名字，换成{spec['认号'][0]}试试")
+
+        try:
+            self.buy(f"{platform}|找{mode}|{line}", spec["作品详情" if mode == "作品" else "链接找账号" if link else "名字找账号"],
+                     {"url" if link else "query": line}, apply)
+        except Miss as miss:
+            self.notes[platform, mode, line] = str(miss)
+            if miss.code in GONE:
+                with self.db:
+                    save(note=f"{miss}。改好这一行再跑")
+        self.say(f"{platform} · {mode}「{clean(line, 30)}」", "对上了" if not self.notes.get((platform, mode, line)) else "没对上，日报里有说明", f"{platform}|找{mode}|{line}")
+
+    def who(self, obj):
+        """这个账号是谁：认证、主体或简介、主页。"""
+        platform, mode, ref = split(obj)
+        known = self.one("select who from names where platform=? and mode=? and ref=? and who<>''", platform, mode, ref)
+        pasted = next((line.partition("｜")[2] for p, m, line, _ in self.rows if (p, m) == (platform, mode) and ref in line), "")
+        return known["who"] if known else pasted or PLATFORMS[platform].get("主页", "编号 {}").format(ref)
+
+    # ---- 看到一条作品 --------------------------------------------------------
+
+    def see(self, obj, state, item, source, at, run):
+        """state 是这个对象在这一页之前的样子。编号没见过、发布时间又晚于它上次查完，才算新发。"""
+        platform, mode, _ = split(obj)
+        pid, published = item["id"], stamp(item.get("published_at"))
+        title = item.get("title") or item.get("text") or ""
+        line, base = state.get("line"), state.get("base")
+        first = self.db.execute("insert or ignore into hits values(?,?,?)", (obj, platform, pid)).rowcount
+        old = self.one("select * from posts where platform=? and id=?", platform, pid)
+        if mode == "作品" or base is None or (published and published <= base):
+            kind = "起点"  # 开始盯之前就有的，哪天看到都只记下来
+        elif published is None:
+            kind = "时间不明"
+        else:
+            kind = "新发" if published > (line or base) else "补录"
+        author, url = (item.get("author") or {}).get("name"), item.get("url")
+        url = url if re.match(r"https?://", url or "") else None
+        focus = bool(obj in self.focus or any(word in f"{title} {item.get('text') or ''}" for word in self.settings["重点词"]))
+        if old is None:
+            self.db.execute("insert into posts(platform,id,title,author,url,published,kind,run,seen,focus) values(?,?,?,?,?,?,?,?,?,?)",
+                            (platform, pid, title, author, url, published, kind, self.run, self.run, focus))
+        else:
+            self.db.execute("update posts set title=?, author=coalesce(?,author), url=coalesce(?,url), published=coalesce(?,published), seen=?, focus=max(focus,?)"
+                            " where platform=? and id=?", (title or old["title"], author, url, published, self.run, focus, platform, pid))
+            rank = ("新发", "时间不明", "补录", "起点")
+            # 别的对象把它当起点记过、但对这个对象是新的，照样报；已经报过的不再报。
+            if first and rank.index(kind) < rank.index(old["kind"]) and (old["run"] == self.run or (kind, old["kind"]) == ("新发", "起点")):
+                self.db.execute("update posts set kind=?, run=? where platform=? and id=?", (kind, self.run, platform, pid))
+        field = "标题" if item.get("title") else "正文"
+        self.title(platform, pid, f"{source} {field}", title if field == "标题" else title[:150])
+        self.count(platform, pid, item.get("metrics"), at, run)
+
+    def title(self, platform, pid, source, title):
+        """只拿同一个接口前后两次的标题比：不同接口给的写法本来就不一样。没标题的比正文开头。"""
+        head = lambda t: bare(t) if source.endswith("标题") else bare(t)[:45]
+        if not head(title):
+            return
+        old = self.one("select title from titles where platform=? and id=? and source=?", platform, pid, source)
+        if old and head(old["title"]) != head(title):
+            self.db.execute("insert into changes values(?,?,?,?,?) on conflict(run,platform,id) do update set new=excluded.new", (self.run, platform, pid, old["title"], title))
+        self.db.execute("insert or replace into titles values(?,?,?,?)", (platform, pid, source, title))
+
+    def count(self, platform, pid, metrics, at, run):
+        values = [v if isinstance(v, int) and not isinstance(v, bool) else None for v in ((metrics or {}).get(m) for m in METRICS)]
+        if any(v is not None for v in values):  # 平台没给的留空，不当 0
+            self.db.execute("insert into stats values(?,?,?,?,?,?,?,?,?) on conflict(platform,id,run) do update set at=excluded.at, "
+                            + ", ".join(f"{m}=coalesce(excluded.{m},{m})" for m in METRICS), (platform, pid, run, at, *values))
+
+    # ---- 查一个对象 ----------------------------------------------------------
+
+    def mark(self, obj, status, why="", pages=0, items=0):
+        self.db.execute("insert into checks values(?,?,?,?,?,?) on conflict(run,obj) do update set pages=pages+excluded.pages, items=max(items,excluded.items),"
+                        " status=excluded.status, why=excluded.why", (self.run, obj, pages, items, status, why))
+
+    def pages(self, obj):
+        return (self.one("select pages from checks where run=? and obj=?", self.run, obj) or {"pages": 0})["pages"]
+
+    def state(self, obj):
+        return dict(self.one("select * from objects where obj=?", obj) or {"misses": 0})
+
+    def recent(self, at):
+        """这一趟里查的，或者没过“几小时内不重查”。"""
+        return bool(at) and ((self.run and at >= self.started) or (not self.again and now() - at < self.settings["几小时内不重查"] * HOUR))
+
+    def fresh(self, obj):
+        return self.recent(self.state(obj).get("done")) and not self.waiting(obj)
+
+    def check(self, obj, name):
+        """查一个对象。每一步存完才走下一步。"""
+        platform, mode, ref = split(obj)
+        with self.db:
+            self.db.execute("insert or ignore into objects(obj) values(?)", (obj,))
+            self.db.execute("update objects set tried=?, name=coalesce(nullif(?,''),name) where obj=?", (now(), name, obj))
+            if not self.fresh(obj) and self.state(obj)["misses"] >= 2 and not self.again:
+                self.mark(obj, "没查", "连着两次查不到（不存在、设为私密或已经删了），先停查了。确认还在，加 --again 跑一次；不要了，就从名单里删掉")
+                return
+        try:  # 刚查过的，里面一步都不走
+            (self.check_work if mode == "作品" else self.check_pages)(obj, platform, mode, ref)
+        except Miss as miss:
+            with self.db:
+                self.db.execute("update objects set misses=misses+? where obj=?", (miss.code in GONE, obj))
+                self.mark(obj, "没查全", str(miss))
+        with self.db:
+            self.db.execute("insert or ignore into checks(run,obj,status,why) values(?,?,'刚查过','')", (self.run, obj))
+
+    def check_pages(self, obj, platform, mode, ref):
+        spec = PLATFORMS[platform]
+        endpoint, *passes = spec["搜索"] if mode == "关键词" else (spec["账号作品"], {})
+        limit = max(1, self.settings[mode + "最多翻几页"]) + len(passes) - 1
+
+        def turn(state):
+            """该翻哪一页：(第几遍, 翻页标记, 请求参数)。第一次盯只要一页当起点，用最后一遍。"""
+            number, _, cursor = (state["cursor"] or "").rpartition(":")
+            number = int(number) if number else 0 if state["line"] or state["base"] else len(passes) - 1
+            return number, cursor, {**passes[number], "query" if mode == "关键词" else "id": ref, **({"cursor": cursor} if cursor else {})}
+
+        def apply(call, body):
+            state, page = self.state(obj), body["page"]
+            number, turned, params = turn(state)
+            run = self.seen_in(call, body)
+            kind, last = passes[number].get("type"), number == len(passes) - 1
+            items = [i for i in body["data"]["items"] if i.get("id") and i.get("type") in (None, kind or i.get("type"))]
+            at, since = stamp(body["meta"].get("fetched_at")) or now(), state["line"] or state["base"]
+            if run != self.run or json.loads(call["params"]) != params:
+                for item in items:  # 以前没等到的那一页：内容收下，这一趟照样从最新一条看起
+                    self.see(obj, state, item, call["endpoint"], at, run)
+                return
+            if not state["cursor"]:
+                state.update(start=at, flaw=None)
+                self.db.execute("delete from looked where obj=?", (obj,))
+            newest = self.one("select max(published) p from hits join posts using(platform,id) where obj=?", obj)["p"]
+            for item in items:
+                self.see(obj, state, item, call["endpoint"], at, run)
+                self.db.execute("insert or ignore into looked values(?,?)", (obj, item["id"]))
+            count = self.one("select count(*) n from looked where obj=?", obj)["n"]
+            cursor = page.get("next_cursor") if page["has_more"] else None
+            lost = sum(w.get("count") or 1 for w in body.get("warnings") or [] if w.get("code") == "items_dropped") + sum(not i.get("id") for i in body["data"]["items"])
+            if lost:
+                state["flaw"] = f"平台这次少给了 {lost} 条"
+            elif page["has_more"] and not (cursor and body["data"]["items"]):
+                state["flaw"] = "平台说后面还有，但没给全"
+            elif last and not turned and not items and newest and (mode == "账号" or newest > at - 5 * DAY):
+                state["flaw"] = "这次一条都没给，但以前明明有"
+            # 翻到哪一刻了：账号从新到旧，看最后一条非置顶的；搜索偶尔夹一条老的，看这一页中间那条
+            dated = [p for p in (stamp(i.get("published_at")) for i in items if not i.get("is_pinned")) if p]
+            reach = (dated[-1] if mode == "账号" else sorted(dated)[len(dated) // 2]) if dated else None
+            met = last and (since is None or bool(reach) and reach < since - OVERLAP[mode])
+            ended = met or (last and not cursor)
+            whole, full = ended and not state["flaw"], not ended and self.pages(obj) + 1 >= limit
+            after = None if ended else f"{number}:{cursor}" if cursor else f"{number + 1}:"
+            if whole and since is None:
+                why = f"看了最新的 {count} 条，当起点" if count else "一条内容都没有，核对一下名单里这一行"
+            elif whole and mode == "账号":
+                why = f"看了 {count} 条，查全了"
+            elif whole:
+                why = f"看了 {count} 条，接上了上次（{clock(since)}）" if met else f"搜索给的 {count} 条都看了"
+                why += f"。离上次 {(at - since) / DAY:.0f} 天，搜索只看近一周，更早的没看到" if at - since > 7 * DAY else ""
+            elif full:
+                why = f"翻满 {limit} 页，还没接上上次（{clock(since)}）"
+                if reach and state["start"] > reach:  # 照这几页的疏密，估一下要翻几页
+                    need = -int(-limit * (state["start"] - since + OVERLAP[mode]) // (state["start"] - reach))
+                    why += f"，只连着看到 {clock(reach)}。要接上大约得翻 {max(need, limit + 1) - len(passes) + 1} 页，想看全就把“{mode}最多翻几页”调大"
+            else:
+                why = state["flaw"] if ended else "查到一半断了"
+            # 进度只在查全时推进，推进到看第一页的时刻。翻页标记只留给这一趟断了重跑用，翻完、翻满都扔掉
+            self.db.execute("update objects set base=coalesce(base,?), line=?, start=?, cursor=?, flaw=?, done=?, misses=0, name=coalesce(name,?) where obj=?", (
+                at, state["start"] if whole else state["line"], None if ended or full else state["start"], None if full else after, state["flaw"],
+                max(call["sent"], self.started) if whole else state["done"], next((i["author"].get("name") for i in items if mode == "账号" and i.get("author")), None), obj))
+            self.mark(obj, "查全" if whole else "没查全", why, 1, count)
+
+        if not self.pages(obj):  # 这一趟还没看过它：以前留下的翻页标记不算数，从最新一条看起
+            with self.db:
+                self.db.execute("update objects set cursor=null, start=null, flaw=null where obj=?", (obj,))
+        restarted = False
+        while not self.fresh(obj):
+            state = self.state(obj)
+            if self.pages(obj) and not state["start"]:
+                return  # 这一趟翻完了，只是没翻全，留给下次
+            try:
+                self.buy(obj, endpoint, turn(state)[2], apply)
+            except Miss as miss:
+                if restarted or not str(miss.code).startswith("cursor_"):
+                    raise
+                restarted = True  # 翻页标记过期了：从头翻，见过的不会重复报
+                with self.db:
+                    self.db.execute("update objects set cursor=null where obj=?", (obj,))
+
+    def see_work(self, platform, ref, item, call, body):
+        """作品第一次查详情。数字另有接口的，详情里的数字不用，免得前后不是一回事。"""
+        spec = PLATFORMS[platform]
+        metrics = item.get("metrics") if spec["作品数字"] == spec["作品详情"] else None
+        self.see(f"{platform}|作品|{ref}", {}, {**item, "id": ref, "metrics": metrics}, call["endpoint"],
+                 stamp(body["meta"].get("fetched_at")) or now(), self.seen_in(call, body))
+
+    def check_work(self, obj, platform, mode, ref):
+        spec = PLATFORMS[platform]
+
+        def done(at):
+            self.db.execute("insert or ignore into hits values(?,?,?)", (obj, platform, ref))
+            self.db.execute("update objects set done=?, misses=0, name=(select title from posts where platform=? and id=?) where obj=?", (at, platform, ref, obj))
+            self.mark(obj, "查全", "", 0, 1)
+
+        def apply(call, body):
+            item = body["data"]["item"]
+            if call["endpoint"] == spec["作品详情"]:
+                self.see_work(platform, ref, item, call, body)
+            else:
+                self.count(platform, ref, item.get("metrics"), stamp(body["meta"].get("fetched_at")) or now(), self.seen_in(call, body))
+                self.db.execute("update posts set seen=? where platform=? and id=?", (self.run, platform, ref))
+            if call["endpoint"] == spec["作品数字"] and self.seen_in(call, body) == self.run:  # 取回的是旧数字就再查一次
+                done(max(call["sent"], self.started))
+
+        while not self.fresh(obj):
+            post = self.one("select * from posts where platform=? and id=?", platform, ref)
+            counted = self.one("select at from stats where platform=? and id=? and run=?", platform, ref, self.run)
+            if post and counted and not self.waiting(obj):  # 这次的列表里已经有它的数字，不再花钱查
+                with self.db:
+                    done(max(now(), self.started))
+                return
+            self.buy(obj, spec["作品数字" if post else "作品详情"], {"url": post["url"]} if spec.get("作品按链接") else {"id": ref}, apply)
+
+    def extras(self):
+        """标了重点的新内容，各补一次：公众号补阅读数，小红书账号的笔记补能打开的链接。"""
+        due = []
+        for platform, spec in PLATFORMS.items():
+            endpoint, need = spec.get("重点补", (None, None))
+            hours = self.settings["公众号阅读数等几小时"] if need == "views" else 0
+            due += [(platform, endpoint, dict(post)) for post in self.all(
+                "select * from posts where platform=? and focus=1 and extra=0 and kind='新发' and published between ? and ? order by published",
+                platform, now() - 7 * DAY, now() - hours * HOUR) if need == "views" or not post["url"]]
+        return due
+
+    def add_extra(self, platform, endpoint, post):
+        pid = post["id"]
+
+        def apply(call, body):
+            item = body["data"]["item"]
+            self.count(platform, pid, item.get("metrics"), stamp(body["meta"].get("fetched_at")) or now(), self.run)
+            self.db.execute("update posts set extra=?, url=coalesce(?,url) where platform=? and id=?", (self.run, item.get("url"), platform, pid))
+
+        try:
+            self.buy(f"{platform}|重点|{pid}", endpoint, {"url": post["url"]} if PLATFORMS[platform].get("作品按链接") else {"id": pid}, apply)
+        except Miss as miss:
+            if miss.code in GONE:
+                with self.db:
+                    self.db.execute("update posts set extra=-1 where platform=? and id=?", (platform, pid))
+
+    # ---- 一次运行 ------------------------------------------------------------
+
+    def targets(self):
+        """名单 → [(对象, 名字)]；还没有编号的进 self.unknown。"""
+        self.focus, self.unknown, rows = set(), [], {}
+        for platform, mode, line, focus in self.rows:
+            ref, name = self.resolve(platform, mode, line)
+            if ref:
+                obj = f"{platform}|{mode}|{ref}"
+                rows[obj] = rows.get(obj) or name
+                self.focus |= {obj} if focus else set()
+            else:
+                self.unknown.append((platform, mode, line, name))
+        return list(rows.items())
+
+    def label(self, obj):
+        platform, mode, ref = split(obj)
+        return f"{platform} · {mode}「{clean(self.state(obj).get('name') or ref, 30)}」"
+
+    def say(self, label, text, target):
+        """查完一个说一声，免得屏幕上半天没动静。"""
+        cost = sum((Decimal(r["charged"] or 0) for r in self.all("select charged from calls where run=? and target=?", self.run, target)), Decimal(0))
+        print(f"{clock(now(), '%H:%M:%S')} {label}：{text}｜{usd(cost)}", flush=True)
+
+    def each(self, jobs):
+        """互不相关的几件事同时做。每件只在等回答时让出锁；有一件要整次停，还没开始的就不查了。"""
+        def work(job):
+            with self.turn:
+                try:
+                    if not self.stopped:
+                        job()
+                except Stop as stop:
+                    self.stopped = self.stopped or str(stop)
+                except BaseException:
+                    self.stopped = self.stopped or "程序出错了"
+                    raise
+
+        pool = ThreadPoolExecutor(self.workers)
+        going = [pool.submit(work, job) for job in jobs]
+        wait(going)
+        pool.shutdown()
+        for one in going:
+            one.result()
+
+    def idle(self):
+        """刚查过、没有欠着的事，就不开新的一次。"""
+        targets = self.targets()
+        asked = all(note != ASK for *_, note in self.unknown)
+        return not self.again and asked and bool(targets) and all(self.fresh(obj) for obj, _ in targets) and not self.extras()
+
+    def go(self):
+        """开一次；上次没走到写日报就断了的，接着那一次走。返回这次写的日报。"""
+        files, old = [], self.one("select * from runs where state='open'")
+        if old:
+            self.run, self.started = old["id"], old["started"]
+            if now() - self.started > RESUME:  # 断了太久：查到的先出一份，再开新的一次
+                self.stopped = "这一次查到一半断了，没查完的在下一份日报里从头查"
+                files.append(self.save_report([obj for obj, _ in self.targets()]))
+                old = None
+        if not old:
+            self.started, name, same = now(), clock(now(), "%Y-%m-%d_%H%M"), 0
+            while self.one("select 1 from runs where file=?", name + (f"-{same}" if same else "")):
+                same += 1
+            with self.db:
+                self.run = self.db.execute("insert into runs(started,state,file) values(?,'open',?)", (self.started, name + (f"-{same}" if same else ""))).lastrowid
+        self.stopped = None
+        try:
+            self.load_prices()
+            rate = (self.free("account")[1].get("data") or {}).get("rate") or {}
+            self.workers = max(1, min(WORKERS, rate.get("concurrent") or 1))
+        except Stop as stop:
+            self.stopped = str(stop)
+        self.targets()
+        asks = [u[:3] for u in self.unknown if u[3] == ASK]
+        if not self.stopped:
+            print(f"名单上 {len(self.rows)} 个，最多同时查 {self.workers} 个，要几分钟。中途断了就马上原样再跑一次，半小时内会接着查。", flush=True)
+        self.each([lambda ask=ask: self.look_up(*ask) for ask in asks])
+        if self.stopped:
+            self.notes.update({ask: self.notes.get(ask) or "停在它前面了" for ask in asks})
+        targets = self.targets()
+
+        def check(obj, name):
+            self.check(obj, name)
+            row = self.one("select * from checks where run=? and obj=?", self.run, obj)
+            self.say(self.label(obj), row["why"] or row["status"].replace("查全", "查到了"), obj)
+
+        # 作品放最后：列表里已经有数字的就不用单查。其余先查最久没查的，免得上限总卡住同几个。
+        order = sorted(targets, key=lambda t: self.state(t[0]).get("tried") or 0)
+        for works in (False, True):
+            self.each([lambda t=t: check(*t) for t in order if (split(t[0])[1] == "作品") == works])
+        self.each([lambda extra=extra: self.add_extra(*extra) for extra in self.extras()])
+        if self.stopped:
+            with self.db:
+                for obj, name in targets:
+                    self.db.execute("insert or ignore into objects(obj,name) values(?,nullif(?,''))", (obj, name))
+                    self.db.execute("insert or ignore into checks(run,obj,status,why) values(?,?,'没查','停在它前面了')", (self.run, obj))
+        return files + [self.save_report([obj for obj, _ in targets])]
+
+    def save_report(self, order):
+        """先把日报写到本地，再把这次标成写完；推送在后面，推不出去只重推。"""
+        markdown, push, table = self.report(order)
+        name = self.one("select file from runs where id=?", self.run)["file"]
+        folder = self.data / "reports"
+        for suffix, content in ((".csv", table), (".md", markdown)):
+            temp = folder / (name + suffix + ".tmp")
+            temp.write_bytes(content.encode("utf-8-sig" if suffix == ".csv" else "utf-8"))
+            os.replace(temp, folder / (name + suffix))
+        with self.db:
+            self.db.execute("update runs set state='saved', push=? where id=?", (push, self.run))
+            self.db.executemany("insert into pushes values(?,?,'等')", [(self.run, c) for c in CHANNELS if os.environ.get(CHANNELS[c][0])])
+        return folder / (name + ".md")
+
+    # ---- 日报 ----------------------------------------------------------------
+
+    def growth(self, platform, pid):
+        """这次和上一次有效记录比：[(指标, 从, 到, 隔几秒)]。缺的数跳过。"""
+        rows = self.all("select * from stats where platform=? and id=? and run<=? order by run desc", platform, pid, self.run)
+        if not rows or rows[0]["run"] != self.run:
+            return []
+        pairs = [(m, next((r for r in rows[1:] if r[m] is not None), None)) for m in METRICS if rows[0][m] is not None]
+        return [(m, r[m], rows[0][m], rows[0]["at"] - r["at"]) for m, r in pairs if r and rows[0]["at"] > r["at"]]
+
+    def report(self, order):
+        """返回 (Markdown 日报, 推到群里的, 表格)。"""
+        run, checks = self.run, {r["obj"]: r for r in self.all("select * from checks where run=?", self.run)}
+        labels = {obj: self.label(obj) for obj in [*order, *checks]}
+        rank, blocks = {obj: i for i, obj in enumerate(labels)}, {obj: {} for obj in labels}
+        changes = {(r["platform"], r["id"]): r for r in self.all("select * from changes where run=?", run)}
+        news, rises, tally, rows = [], [], dict.fromkeys(("新发", "涨得快", "改了标题", "补录", "时间不明"), 0), []
+        heat = {}  # 日报里的一行 -> 多热。群里放不下全部时，先留热的
+
+        def show(platform, m, value):
+            wechat = (platform, m) == ("公众号", "views")
+            return f"{'阅读' if wechat else METRICS[m]} {'10 万+' if wechat and value > 100000 else value}"
+
+        def span(seconds):
+            if seconds < HOUR:
+                return f"{max(1, int(seconds // 60))} 分钟"
+            return f"{seconds / HOUR:.0f} 小时" if seconds < 48 * HOUR else f"{seconds / DAY:.1f} 天".replace(".0", "")
+
+        for post in self.all("select * from posts where seen=? or run=? or extra=? order by published desc", run, run, run):
+            platform, pid = post["platform"], post["id"]
+            found = sorted((h["obj"] for h in self.all("select obj from hits where platform=? and id=?", platform, pid) if h["obj"] in rank), key=rank.get)
+            if not found:
+                continue
+            title, block, mode = clean(post["title"]) or "（没有标题）", blocks[found[0]], split(found[0])[1]
+            stats = self.one("select * from stats where platform=? and id=? and run=?", platform, pid, run)
+            numbers = " ".join(show(platform, m, stats[m]) for m in METRICS if stats and stats[m] is not None)
+            home = next((PLATFORMS[platform].get("主页", "").format(split(o)[2]) for o in found if split(o)[1] == "账号"), "")
+            link = f"[{title}]({post['url']})" if post["url"] else f"{title}（[主页]({home})）" if home else title
+            link += f"｜{clean(post['author'], 20)}" if post["author"] and mode != "账号" else ""
+            moves = self.growth(platform, pid)
+            moved = lambda some: "，".join(f"{show(platform, m, a)} → {show(platform, m, b).split(' ', 1)[1]}" for m, a, b, _ in some)
+            kinds = []
+
+            def add(kind, line, hot=0):
+                block.setdefault(kind, []).append(line)
+                heat[line] = hot
+                if kind in tally:
+                    tally[kind] += 1
+                    kinds.append(kind)
+
+            acts = [(m, stats[m]) for m in ("likes", "comments", "favorites", "shares") if stats and stats[m]]
+            hot = sum(n for _, n in acts)
+            if post["run"] == run and post["kind"] != "起点":
+                also = "｜也在 " + "、".join(labels[o] for o in found[1:]) if len(found) > 1 else ""
+                add(post["kind"], f"- {clock(post['published'])} {link}{'｜' + numbers if numbers else ''}{also}", hot)
+                if post["kind"] == "新发" and post["focus"]:
+                    told = " ".join(show(platform, m, n) for m, n in acts)
+                    news.append((any(o in self.focus for o in found), hot, post["published"], labels[found[0]], f"《{title}》" + (f"（{told}）" if told else "")))
+            fast = [x for x in moves if x[2] - x[1] >= max(1, self.settings["涨得快至少涨"]) and (x[2] - x[1]) * 100 >= x[1] * self.settings["涨得快至少涨百分之"]]
+            if fast:
+                most = max(b - a for _, a, b, _ in fast)
+                add("涨得快", f"- {link}｜{span(fast[0][3])}里 {moved(fast)}", most)
+                rises.append((most, f"《{title}》{span(fast[0][3])}里{moved(fast[:1])}"))
+            if (platform, pid) in changes:
+                add("改了标题", f"- {link}｜原来叫《{clean(changes[platform, pid]['old'])}》", hot)
+            if post["extra"] == run and platform == "公众号" and stats:
+                add("重点文章的阅读数", f"- {link}｜发出 {span(stats['at'] - post['published'])}｜{numbers}", hot)
+            for obj in found:
+                if split(obj)[1] == "作品":
+                    blocks[obj]["盯着的作品"] = [f"- {link}｜" + (
+                        f"{span(moves[0][3])}里 {moved([x for x in moves if x[1] != x[2]]) or '数字没动'}" if moves else numbers or "平台没给数字")]
+                likes = next((x for x in moves if x[0] == "likes"), None)
+                rows.append(["、".join(kinds) or ("起点" if post["run"] == run else "没变化"), *split(obj)[:2], labels[obj].split("「", 1)[1][:-1],
+                             clock(post["published"], "%Y-%m-%d %H:%M"), post["title"], post["author"], *(stats[m] if stats else None for m in METRICS),
+                             likes and likes[2] - likes[1], likes and round(likes[3] / HOUR, 1), post["url"] or home])
+
+        fine = [o for o in labels if o in checks and checks[o]["status"] == "查全"]
+        first = [o for o in fine if split(o)[1] != "作品" and not self.one("select 1 from checks where obj=? and run<? and pages>0", o, run)]
+        short = [f"- {labels[o]}：{c['why']}" + ("。看到的都在上面" + ("" if "翻满" in c["why"] else "，下次从最新一条看起，一直补到上次")) * (c["status"] == "没查全")
+                 for o, c in checks.items() if c["status"] in ("没查全", "没查")]
+        lines = [f"- {p} · {m}「{clean(line, 30)}」：{note}" for p, m, line, note in self.unknown]
+        count = "，".join(f"{kind} {n} 条" for kind, n in tally.items() if n)
+        # 先看哪 3 条：标了 [重点] 的对象在前，其余互动多的在前，没有数字的看时间；不够 3 条拿涨得快的补
+        news, new = sorted(news, reverse=True)[:3], {}
+        for *_, label, text in news:
+            new.setdefault(label, []).append(text)
+        big = [f"{label} 有新的{'、'.join(texts)}" for label, texts in new.items()] + [text for _, text in sorted(rises, reverse=True)][:3 - len(news)]
+        if big:
+            head = f"先看：{'；'.join(big)}。一共{count}。"
+        elif count:
+            head = f"没有大事。{count}。"
+        elif first:
+            head = f"第一次查，记下了 {sum(checks[o]['items'] for o in first)} 条现有内容当起点，下次开始报新的。"
+        else:
+            head = ("查到的部分没有变化。" if short or lines else "没有变化。") if fine else "这次没查成。"
+        head += f"有 {len(short)} 个没查完，不能当成没更新，原因在下面。" if short else ""
+        head += f"名单里有 {len(lines)} 行还没对上，看下面怎么改。" if lines else ""
+        if not short and not self.stopped:
+            modes = {split(o)[1] for o in fine if o not in first}
+            done = [text for mode, text in (("账号", "账号都查全了"), ("关键词", "关键词看完了搜索给的新内容"), ("作品", "作品都查到了")) if mode in modes]
+            head += "，".join(done) + "。" * bool(done)
+
+        waiting = self.all("select reserve from calls where run=? and state='sent'", run)
+        lost = self.all("select 1 from calls where run=? and state='lost'", run)
+        held = sum((Decimal(r["reserve"]) for r in waiting), Decimal(0))
+        cost = f"这次花了 {usd(self.spent('run', run) - held)}"
+        cost += f"，另有 {len(waiting)} 次没等到回答，最多 {usd(held)}，下次取回时记准" if waiting else ""
+        cost += f"（其中 {len(lost)} 次超过一天没等到回答，按最多算的）" if lost else ""
+        cost += f"。本月 {usd(self.spent('month', clock(now(), '%Y-%m')))}，上限 {usd(self.settings['每月最多花'])}。"
+
+        body, tail = [], []
+        met = self.all("select * from names where run=? and mode='账号' and ref is not null", run)
+        if met:
+            body = ["**这次认下的账号，看一眼认没认错**（错了就把名单里那一行换成主页链接，公众号换成它一篇文章的链接）"]
+            body += [f"- {r['platform']}「{clean(r['line'], 30)}」→ {clean(r['name'], 30)}｜{self.who(r['platform'] + '|账号|' + r['ref'])}" for r in met]
+        notes = {"补录": "（上次查完之前发的，这次才第一次看到）", "时间不明": "（平台没给发布时间，自己看一眼）"}
+        for obj, block in blocks.items():
+            body += [f"## {labels[obj]}"] if block else []
+            for kind in ("新发", "涨得快", "改了标题", "重点文章的阅读数", "盯着的作品", "时间不明", "补录"):
+                body += [f"**{kind}**{notes.get(kind, '')}", *block[kind]] if kind in block else []
+        if short or self.stopped:
+            tail = ["## 没查完的", *([f"**停下的原因：{self.stopped}**"] if self.stopped else []), *short]
+        tail += ["## 名单里还没对上的", *lines] if lines else []
+        checked = ["## 查了哪些"]
+        for obj in fine:
+            line = f"- {labels[obj]}：{checks[obj]['why'] or '查到了'}"
+            if obj in first:
+                newest = self.one("select title, published from hits join posts using(platform,id) where obj=? order by published desc", obj)
+                line += f"。最近一条 {clock(newest['published'])}《{clean(newest['title'], 30)}》" if newest else ""
+            elif not blocks[obj]:
+                line += "，没有变化"
+            checked.append(line + (f"。盯的是：{self.who(obj)}" if split(obj)[1] == "账号" else ""))
+        checked += [f"- {labels[o]}：{self.settings['几小时内不重查']:g} 小时内刚查过，没重查" for o in labels if o in checks and checks[o]["status"] == "刚查过"]
+        if any(split(o)[1] == "关键词" for o in labels):
+            checked.append("关键词看的是近一周、按最新排的搜索结果，给几条看几条，不等于平台上全部的；从结果里消失不代表删除。")
+
+        title, markdown = f"同行早报 {clock(self.started)}", ""
+        for line in (f"# {title}", f"**{head}**", cost, *body, *tail, *checked):
+            markdown += ("\n" if line.startswith("- ") and markdown.rsplit("\n", 1)[-1].startswith(("- ", "    ")) else "\n\n") + line
+        sheet = io.StringIO()
+        # 以 = + - @ 开头的文字，Excel 会当公式算，前面垫一个单引号
+        csv.writer(sheet).writerows([
+            ["情况", "平台", "盯法", "对象", "发布时间", "标题", "作者", "赞", "评论", "收藏", "转发", "播放或阅读", "赞比上次多", "隔几小时", "链接"],
+            *(["'" + v if isinstance(v, str) and v.startswith(tuple("=+-@")) else v for v in row] for row in rows)])
+        return markdown.strip() + "\n", json.dumps({"title": title, "head": f"**{head}**", "body": [[line, heat.get(line)] for line in body], "tail": [*tail, cost]}, ensure_ascii=False), sheet.getvalue()
+
+    # ---- 推送 ----------------------------------------------------------------
+
+    def push(self):
+        """把写好还没推出去的日报推掉。返回有没有全推成功。"""
+        good = True
+        for row in self.all("select p.run, channel, push, started from pushes p join runs r on r.id=p.run where p.state='等' order by p.run, p.rowid"):
+            env, sender = CHANNELS[row["channel"]]
+            hook = os.environ.get(env)
+            if not hook or now() - row["started"] > 3 * DAY:
+                state = "没推"
+            else:
+                try:
+                    url, body = sender(hook, json.loads(row["push"]))
+                    raw = json.loads(http(url, {"Content-Type": "application/json"}, json.dumps(body, ensure_ascii=False).encode(), 30)[1])
+                    code = raw.get("code", raw.get("errcode"))
+                    if code != 0:
+                        raise ValueError(f"{code} {raw.get('msg') or raw.get('errmsg')}")
+                    state = "推了"
+                except (OSError, ValueError, HTTPException, AttributeError) as error:
+                    good = False
+                    print(f"{row['channel']}没推成功（{clean(error, 120)}）。日报已存在本地，下次运行先补推，不用重新花钱；现在就想补推：python3 monitor.py push")
+                    continue
+            with self.db:
+                self.db.execute("update pushes set state=? where run=? and channel=?", (state, row["run"], row["channel"]))
+        return good
+
+    # ---- 先看花多少 ----------------------------------------------------------
+
+    def plan(self):
+        self.load_prices()
+        usual = most = Decimal(0)
+        targets = self.targets()
+        print("这次要查：")
+        for obj, name in targets:
+            platform, mode, ref = split(obj)
+            spec, state = PLATFORMS[platform], self.state(obj)
+            label = f"{platform} · {mode}「{clean(name or state.get('name') or ref, 30)}」"
+            if self.fresh(obj) or (state["misses"] >= 2 and not self.again):
+                print(f"- {label}：不查。" + (f"{self.settings['几小时内不重查']:g} 小时内刚查过" if self.fresh(obj) else "连着两次查不到了"))
+                continue
+            if mode == "作品":
+                known = self.one("select 1 from posts where platform=? and id=?", platform, ref)
+                ends = {spec["作品数字"]} | (set() if known else {spec["作品详情"]})
+                low = high = sum(self.price(e) for e in ends)
+            else:
+                endpoint, *passes = spec["搜索"] if mode == "关键词" else (spec["账号作品"], {})
+                price, limit = self.price(endpoint), max(1, self.settings[mode + "最多翻几页"]) + len(passes) - 1
+                last = self.one("select pages from checks where obj=? and pages>0 order by run desc", obj)
+                low = high = price  # 第一次只看一页，当起点
+                if state.get("base"):
+                    low, high = price * min(max(last["pages"], len(passes)), limit), price * limit
+            owed = Decimal((self.waiting(obj) or {"reserve": 0})["reserve"])  # 上次没等到回答的，先取回来
+            low, high = low + owed, high + owed
+            usual, most = usual + low, most + high
+            print(f"- {label}：{usd(low)}" + (f"，最多 {usd(high)}" if high > low else ""))
+        for platform, mode, line, note in self.unknown:
+            spec = PLATFORMS[platform]
+            if note != ASK:
+                print(f"- {platform} · {mode}「{clean(line, 30)}」：不查。{note}")
+                continue
+            find = self.price(spec["作品详情" if mode == "作品" else "链接找账号" if is_link(line) else "名字找账号"])
+            then = self.price(spec["作品数字" if mode == "作品" else "账号作品"])
+            then = Decimal(0) if mode == "作品" and spec["作品数字"] == spec["作品详情"] else then
+            usual, most = usual + find + then, most + find + then
+            print(f"- {platform} · {mode}「{clean(line, 30)}」：{usd(find + then)}（第一次要换成编号 {usd(find)}，以后不用）")
+        due = self.extras()
+        extra = sum((self.price(e) for _, e, _ in due), Decimal(0))
+        if due:
+            usual, most = usual + extra, most + extra
+            print(f"- 重点内容补 {len(due)} 条：{usd(extra)}")
+        # 新内容要查了才知道有几条，所以有重点的，最多只能说到上限；第一次只记起点，没有新内容
+        more = (self.focus or self.settings["重点词"]) and any(self.state(o).get("base") and "重点补" in PLATFORMS[split(o)[0]] for o, _ in targets)
+        if more:
+            print("- 标了重点的新内容另补：公众号每篇补一次阅读数，小红书账号每条补一次链接，都算在上限里")
+        month = self.spent("month", clock(now(), "%Y-%m"))
+        cap = min(Decimal(str(self.settings["每次最多花"])), max(Decimal(0), Decimal(str(self.settings["每月最多花"])) - month))
+        ceiling = cap if more else min(most, cap)
+        print(f"\n一般花 {usd(min(usual, cap))}，最多花 {usd(ceiling)}，到了就停。本月已花 {usd(month)}，上限 {usd(self.settings['每月最多花'])}。")
+        if os.environ.get("DATAXAPI_API_KEY"):
+            status, body = self.free("account")
+            if status == 200:
+                print(f"账户余额 {usd(body['data']['balance'])}。")
+            elif status == 401:
+                print(f"Key 不对，或者已经停用、过期：{KEYS_PAGE}")
+        else:
+            print(f"还没设 Key。免费试用最多 333 次，不用绑卡：{SIGN_UP}")
+
+
+# ---- 三个群机器人：地址放环境变量，没设就不推 ------------------------------------
+
+
+def fit(message, size, gap="\n"):
+    """按群里的长度上限裁：开头、没查完的和花费优先留；中间每一类先留最热的 8 条，还放不下就 5、3、1 条，不让一个热词把后面的挤掉。"""
+    lines = [message["title"], message["head"], *(line for part in message["tail"][:-1] for line in part.splitlines()), message["tail"][-1]]
+    size -= 100
+    while len(gap.join(lines).encode()) > size and len(lines) > 3:
+        lines.pop(-2)
+    room = size - len(gap.join(lines).encode())
+    for most in (8, 5, 3, 1):
+        body = []
+        for listed, group in groupby(message["body"], key=lambda x: x[1] is not None):
+            group = list(group)
+            kept = sorted(sorted(range(len(group)), key=lambda i: -group[i][1])[:most]) if listed else range(len(group))
+            body += [group[i][0] for i in kept]
+            body += [f"- 还有 {len(group) - len(kept)} 条，在本地日报里"] if len(kept) < len(group) else []
+        if len(gap.join(["", *body]).encode()) <= room:
+            return gap.join(lines[:2] + body + lines[2:])
+    short = []
+    for line in body:
+        room -= len((line + gap).encode())
+        if room < 0:
+            short.append("……还有，完整的在本地日报里")
+            break
+        short.append(line)
+    return gap.join(lines[:2] + short + lines[2:])
+
+
+def feishu(hook, message):
+    # 标题在卡片顶上，正文不再写一遍；机器人按“关键词”放行的，看的是正文，所以“同行早报”留在最后一行。
+    # 最后一行单独一段，跟在列表后面会被并进最后一条
+    text, cost = fit(message, 9000).split("\n", 1)[1].rsplit("\n", 1)
+    card = {"schema": "2.0", "header": {"title": {"tag": "plain_text", "content": message["title"]}, "template": "blue"},
+            "body": {"elements": [{"tag": "markdown", "content": part} for part in (text, f"同行早报：{cost}")]}}
+    body = {"msg_type": "interactive", "card": card}
+    secret = os.environ.get("FEISHU_SECRET")
+    if secret:
+        body["timestamp"] = str(int(now()))
+        body["sign"] = base64.b64encode(hmac.new(f"{body['timestamp']}\n{secret}".encode(), b"", hashlib.sha256).digest()).decode()
+    return hook, body
+
+
+def wecom(hook, message):
+    return hook, {"msgtype": "markdown", "markdown": {"content": fit(message, 4000)}}
+
+
+def dingtalk(hook, message):
+    secret = os.environ.get("DINGTALK_SECRET")
+    if secret:
+        at = str(int(now() * 1000))
+        sign = base64.b64encode(hmac.new(secret.encode(), f"{at}\n{secret}".encode(), hashlib.sha256).digest()).decode()
+        hook += f"&timestamp={at}&sign={quote_plus(sign)}"
+    return hook, {"msgtype": "markdown", "markdown": {"title": message["title"], "text": fit(message, 9000, "\n\n")}}
+
+
+CHANNELS = {"飞书": ("FEISHU_WEBHOOK", feishu), "企业微信": ("WECOM_WEBHOOK", wecom), "钉钉": ("DINGTALK_WEBHOOK", dingtalk)}
+
+
+def load_env(path):
+    """定时任务里没有平时终端的环境变量，所以也读名单旁边的 .env；已经设好的环境变量优先。"""
+    if path.exists():
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
+            name, equals, value = line.strip().removeprefix("export ").partition("=")
+            if equals and not name.startswith("#") and value.strip():
+                os.environ.setdefault(name.strip(), value.strip().strip("'\""))
+    if not os.environ.get("DATAXAPI_API_KEY"):  # 用 npx dataxapi login 登录过的，Key 存在这个文件里
+        try:
+            login = Path(os.environ.get("DATAXAPI_CONFIG") or Path.home() / ".config" / "dataxapi" / "config.json")
+            os.environ["DATAXAPI_API_KEY"] = str(json.loads(login.read_text(encoding="utf-8")).get("api_key") or "")
+        except (OSError, ValueError, AttributeError):
+            pass
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("command", choices=("plan", "run", "push"))
+    parser.add_argument("--list", default=str(Path(__file__).resolve().parent / "watchlist.txt"), help="名单文件，默认是同目录的 watchlist.txt")
+    parser.add_argument("--again", action="store_true", help="刚查过的、之前没查到的也再查一次，会照常花钱")
+    args = parser.parse_args(argv)
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+    path = Path(args.list).resolve()
+    load_env(path.parent / ".env")
+    if args.command == "run" and not re.fullmatch(r"[!-~]+", os.environ.get("DATAXAPI_API_KEY", "")):
+        sys.exit(f"还没设 Key。拿一把（免费试用最多 333 次，不用绑卡）：{SIGN_UP}\n然后在同目录的 .env 里写一行：DATAXAPI_API_KEY=你的Key")
+    monitor = Monitor(path, args.again)
+    try:
+        if args.command == "plan":
+            monitor.plan()
+            return 0
+        good = monitor.push()
+        if args.command == "push":
+            print("没推的都推完了" if good else "还有没推成功的")
+            return 0 if good else 1
+        if not monitor.one("select 1 from runs where state='open'") and monitor.idle():
+            print(f"{monitor.settings['几小时内不重查']:g} 小时内刚查过，这次没重查，没花钱。日报在 data/reports/。一定要再查：加 --again")
+            return 0 if good else 1
+        for file in monitor.go():
+            print(file.read_text(encoding="utf-8"))
+            print(f"日报：{file}\n表格：{file.with_suffix('.csv')}\n")
+        return 0 if monitor.push() and good and not monitor.stopped else 1
+    except (Stop, Miss) as error:
+        print(error)
+        return 1
+    except KeyboardInterrupt:
+        print("停了。已经查到的和花掉的都存好了。半小时内再跑会接着查，过后就从最新一条看起", flush=True)
+        os._exit(130)  # 不等还没回来的请求；它们的编号已经存盘，下次取回
+    finally:
+        monitor.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
