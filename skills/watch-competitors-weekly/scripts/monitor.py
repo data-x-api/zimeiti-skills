@@ -21,7 +21,9 @@ import io
 import json
 import os
 import re
+import shlex
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -208,6 +210,9 @@ KINDS = {"新发": "New", "涨得快": "Growing fast", "改了标题": "Title ch
 
 BASE = "https://api.dataxapi.com/v1/"
 SOURCE = "skill.watch-competitors-weekly"
+COMMAND = "python3 monitor.py"
+if __package__:  # 从 PyPI 装的：命令是包名，名单默认在当前文件夹
+    SOURCE, COMMAND = "pypi-social-media-monitor", "social-media-monitor"
 ASK = "还没换成编号"
 ENGLISH = False  # 名单第一个 [标题] 是英文，就全用英文
 GONE = ("not_found", "invalid_params")  # 再查也一样的回答
@@ -358,6 +363,10 @@ def read_list(path):
     """名单：[设置] 里是 名字 = 值；[平台 盯法] 下面一行一个。返回 (设置, [(平台, 盯法, 那一行, 是否重点)])。"""
     global ENGLISH
     if not path.exists():
+        if __package__:
+            sys.exit(f"还没有名单 {path}。新建这个文件，写上要盯的，比如：\n\n[小红书 关键词]\n露营咖啡\n\n[抖音 账号]\nhttps://www.douyin.com/user/…\n\n"
+                     f"No list at {path} yet. Create that file and name what to watch, for example:\n\n[TikTok accounts]\n@starbucks\n\n[X keywords]\nmatcha latte\n\n"
+                     f"全部写法 / Everything it can hold: https://github.com/data-x-api/social-media-monitor#readme")
         sys.exit(f"还没有名单 {path.name}。从 examples/ 里复制一份改：cp examples/xiaohongshu.txt {path.name}\n"
                  f"No {path.name} yet. Copy one from examples/ and edit it: cp examples/tiktok.txt {path.name}")
     raw = path.read_bytes()
@@ -564,17 +573,22 @@ class Monitor:
     def receipt(self, body, call):
         """这次扣了多少。重发取回来的写的是 0，要按请求号查当时扣的。"""
         try:
-            data = body["data"]
             charged = Decimal(str(body["meta"]["billing"]["amount"]))
-            whole = isinstance(data.get("item"), dict) or (isinstance(body["page"]["has_more"], bool) and all(isinstance(i, dict) for i in data["items"]))
-        except (KeyError, TypeError, AttributeError, ArithmeticError):
+            if not (charged.is_finite() and charged >= 0):
+                raise ValueError
+        except (KeyError, TypeError, ValueError, ArithmeticError):  # 没写扣了多少，才按上限记
             raise Miss(T("返回的内容不完整", "the answer was not complete"), "incomplete", Decimal(call["reserve"]))
         if body["meta"].get("replayed"):
             try:
                 charged = Decimal(str(self.free(f"calls/{body['request_id']}")[1]["data"]["charged"]))
             except (Stop, KeyError, TypeError, ArithmeticError):
                 raise Miss(T("取回来了，但没查到当时扣了多少，下次再取，不会多扣", "the answer came, but not what it cost; the next run fetches it again at no extra charge"), "no_answer", None)
-        if not whole:
+        try:
+            data = body["data"]
+            whole = isinstance(data.get("item"), dict) or (isinstance(body["page"]["has_more"], bool) and all(isinstance(i, dict) for i in data["items"]))
+        except (KeyError, TypeError, AttributeError):
+            whole = False
+        if not whole:  # 内容缺了，扣多少写着：按写着的记
             raise Miss(T("返回的内容不完整", "the answer was not complete"), "incomplete", charged)
         return body, charged
 
@@ -1284,8 +1298,8 @@ class Monitor:
                         f"Not posted to {channel}: this report is more than three days old, so it is no longer posted. It is in data/reports/{row['file']}.md"))
             elif not hook:
                 failed += 1
-                print(T(f"{channel}没推成功：没有找到群机器人地址 {env}。日报在 data/reports/{row['file']}.md。三天内在 .env 里填回地址，再运行 python3 monitor.py push 就会补推",
-                        f"Not posted to {channel}: {env} is not set. The report is in data/reports/{row['file']}.md. Put the address back in .env within three days and run python3 monitor.py push to post it"))
+                print(T(f"{channel}没推成功：没有找到群机器人地址 {env}。日报在 data/reports/{row['file']}.md。三天内在 .env 里填回地址，再运行这一条就会补推：{self.by_hand}",
+                        f"Not posted to {channel}: {env} is not set. The report is in data/reports/{row['file']}.md. Put the address back in .env within three days, then post it with: {self.by_hand}"))
                 continue
             else:
                 try:
@@ -1302,8 +1316,8 @@ class Monitor:
                     state, sent = "推了", sent + 1
                 except (OSError, ValueError, HTTPException, AttributeError) as error:
                     failed += 1
-                    print(T(f"{channel}没推成功（{clean(error, 120)}）。日报已存在本地，下次运行先补推，不用重新花钱；现在就想补推：python3 monitor.py push",
-                            f"Could not post to {channel} ({clean(error, 120)}). The report is saved, and the next run posts it first at no cost. To post it now: python3 monitor.py push"))
+                    print(T(f"{channel}没推成功（{clean(error, 120)}）。日报已存在本地，下次运行先补推，不用重新花钱；现在就想补推：{self.by_hand}",
+                            f"Could not post to {channel} ({clean(error, 120)}). The report is saved, and the next run posts it first at no cost. To post it now: {self.by_hand}"))
                     continue
             with self.db:
                 self.db.execute("update pushes set state=? where run=? and channel=?", (state, row["run"], row["channel"]))
@@ -1468,22 +1482,31 @@ def load_env(path):
             pass
 
 
+def push_by_hand(given):
+    """照抄就能补推的命令：脚本和名单都用这次敲的路径，带空格的加引号。"""
+    windows = os.name == "nt"
+    words = [COMMAND] if __package__ else ["py" if windows else "python3", sys.argv[0]]
+    words += ["push", *(["--list", given] if given else [])]
+    return subprocess.list2cmdline(words) if windows else shlex.join(words)
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(description=__doc__.replace("python3 monitor.py", COMMAND), formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=("plan", "run", "push"))
-    parser.add_argument("--list", default=str(Path(__file__).resolve().parent / "watchlist.txt"), help="名单文件，默认是同目录的 watchlist.txt / the list, watchlist.txt in this folder unless given")
+    parser.add_argument("--list", help="名单文件，默认是同目录的 watchlist.txt / the list, watchlist.txt in this folder unless given")
     parser.add_argument("--again", action="store_true", help="刚查过的、之前没查到的也再查一次，会照常花钱 / check again what was just checked or not found, at the usual cost")
     args = parser.parse_args(argv)
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="replace")
-    path = Path(args.list).resolve()
+    path = Path(args.list or ("watchlist.txt" if __package__ else Path(__file__).resolve().parent / "watchlist.txt")).resolve()
     load_env(path.parent / ".env")
     if args.command == "run" and not re.fullmatch(r"[!-~]+", os.environ.get("DATAXAPI_API_KEY", "")):
         read_list(path)  # 先看名单，好知道用哪种话说
-        sys.exit(T(f"还没设 Key。拿一把（免费试用最多 333 次，不用绑卡）：{sign_up()}\n然后在同目录的 .env 里写一行：DATAXAPI_API_KEY=你的Key",
-                   f"No key set yet. Get one (free trial, up to 333 calls, no card): {sign_up()}\nThen write this line in .env next to monitor.py: DATAXAPI_API_KEY=your key"))
+        sys.exit(T(f"还没设 Key。拿一把（免费试用最多 333 次，不用绑卡）：{sign_up()}\n然后在名单旁边的 .env 里写一行：DATAXAPI_API_KEY=你的Key",
+                   f"No key set yet. Get one (free trial, up to 333 calls, no card): {sign_up()}\nThen write this line in .env next to your list: DATAXAPI_API_KEY=your key"))
     monitor = Monitor(path, args.again)
+    monitor.by_hand = push_by_hand(args.list)
     try:
         if args.command == "plan":
             monitor.plan()
