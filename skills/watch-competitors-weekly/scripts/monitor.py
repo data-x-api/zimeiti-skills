@@ -1256,11 +1256,11 @@ class Monitor:
         for line in (f"# {title}", f"**{head}**", cost, *body, *tail, *checked):
             markdown += ("\n" if line.startswith("- ") and markdown.rsplit("\n", 1)[-1].startswith(("- ", "    ")) else "\n\n") + line
         sheet = io.StringIO()
-        # 以 = + - @ 开头的文字，Excel 会当公式算，前面垫一个单引号
+        # = + - @ 开头的文字（前面有空格也算），Excel 会当公式算，前面垫一个单引号
         csv.writer(sheet).writerows([
             T(["情况", "平台", "盯法", "对象", "发布时间", "标题", "作者", "赞", "评论", "收藏", "转发", "播放或阅读", "赞比上次多", "隔几小时", "链接"],
               ["Status", "Platform", "Watched by", "Target", "Published", "Title or text", "Author", "Likes", "Comments", "Saves", "Shares", "Views or reads", "Likes gained", "Over hours", "Link"]),
-            *(["'" + v if isinstance(v, str) and v.startswith(tuple("=+-@")) else v for v in row] for row in rows)])
+            *(["'" + v if isinstance(v, str) and re.match(r"\s*(?![+-]\d+(\.\d+)?$)[=+\-@＝＋－＠]", v) else v for v in row] for row in rows)])
         return markdown.strip() + "\n", json.dumps({"title": title, "head": f"**{head}**", "body": [[line, heat.get(line)] for line in body], "tail": [*tail, cost]}, ensure_ascii=False), sheet.getvalue()
 
     # ---- 推送 ----------------------------------------------------------------
@@ -1480,6 +1480,8 @@ def main(argv=None):
             print(T(f"{hours} 小时内刚查过，这次没重查，没花钱。日报在 data/reports/。一定要再查：加 --again",
                     f"Checked within {hours} hours, so not checked again and nothing spent. Reports are in data/reports/. To check anyway, add --again"))
             return 0 if good else 1
+        if not monitor.one("select 1 from runs"):  # 头一次：先说清要查什么、最多花多少，再开始花钱；以后定时跑，不再说
+            monitor.plan()
         for file in monitor.go():
             print(file.read_text(encoding="utf-8"))
             print(T(f"日报：{file}\n表格：{file.with_suffix('.csv')}\n", f"Report: {file}\nTable: {file.with_suffix('.csv')}\n"))

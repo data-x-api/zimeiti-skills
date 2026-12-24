@@ -6,7 +6,7 @@
 //   node export.mjs --id gh_xxx | --name 36氪 | --article <它任意一篇文章的链接> [--since 2025-01-01] [--max-pages 20] [--max-spend 1] [--tab articles]
 //                   [--out 36kr.csv] [--continue] [--plan]
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
-import { connect, usd } from "./dataxapi.mjs";
+import { connect, csvLine, usd } from "./dataxapi.mjs";
 
 const SOURCE = "skill.wechat-history-export";
 const CAP = "wechat_mp.accounts.articles.list";
@@ -67,7 +67,6 @@ if (state) {
 if (existsSync(OUT)) for (const line of readFileSync(OUT, "utf8").split("\n").slice(1)) { const id = line.match(/__biz=[^&]+&mid=\d+&idx=\d+/)?.[0]; if (id) seen.add(id); }
 else writeFileSync(OUT, "\ufeff" + cols.join(",") + "\n");
 
-const esc = (v) => (/[",\n]/.test(String(v ?? "")) ? `"${String(v).replace(/"/g, '""')}"` : String(v ?? ""));
 let done = 0, added = 0, oldest = "", stop = "";
 while (done < pages) {
   const r = await dx.call(CAP, { id: ID, tab: TAB, view: "full", ...(cursor ? { cursor } : {}) }, { token, begin: (asked) => save({ ...place, asked }) });
@@ -82,7 +81,7 @@ while (done < pages) {
     if (seen.has(key)) continue;
     seen.add(key); added += 1;
     oldest = x.published_at ?? oldest;
-    appendFileSync(OUT, [NAME, ID, x.published_at, x.ext?.position ?? "", x.ext?.content_type ?? "", x.title, x.text, url, x.ext?.cover_url ?? ""].map(esc).join(",") + "\n");
+    appendFileSync(OUT, csvLine([NAME, ID, x.published_at, x.ext?.position ?? "", x.ext?.content_type ?? "", x.title, x.text, url, x.ext?.cover_url ?? ""]) + "\n");
   }
   cursor = body.page?.has_more && !reachedSince ? body.page.next_cursor : null;
   place = { cursor, cursor_expires_at: body.page?.cursor_expires_at ?? null, pages_done: done, oldest };
@@ -91,7 +90,7 @@ while (done < pages) {
   if (!cursor) { stop = "已经翻到这个号最早的一篇。"; break; }
 }
 if (!stop) stop = `到了页数或花费上限（${done} 页）。还有更早的：一小时内用同样的参数加 --continue 接着翻。`;
-const total = existsSync(OUT) ? readFileSync(OUT, "utf8").trim().split("\n").length - 1 : 0;
+const total = existsSync(OUT) ? readFileSync(OUT, "utf8").replace(/"[^"]*"/g, "").trim().split("\n").length - 1 : 0; // a line break inside a cell is not a new row
 console.log([
   `# 公众号「${NAME}」历史文章导出`, "",
   `- 这次翻了 ${done} 页，新写入 ${added} 篇，表里共 ${total} 篇；最早一篇发于 ${oldest || "—"}。`,

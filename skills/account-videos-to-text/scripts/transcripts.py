@@ -617,7 +617,8 @@ def save(videos, out, with_srt):
     table = [[c[ENGLISH] for c in COLUMNS], *map(line, videos)]
     with (out / "index.csv.tmp").open("w", encoding="utf-8-sig", newline="") as file:  # 带 BOM，Excel 打开中文不乱码
         writer = csv.writer(file)
-        writer.writerows([["'" + str(c) if str(c)[:1] in ("=", "+", "-", "@") else c for c in row] for row in table])
+        # = + - @ 开头的文字（前面有空格也算），Excel 会当公式算，前面加个单引号
+        writer.writerows([["'" + c if isinstance(c, str) and re.match(r"\s*(?![+-]\d+(\.\d+)?$)[=+\-@＝＋－＠]", c) else c for c in row] for row in table])
     (out / "index.csv.tmp").replace(out / "index.csv")
     short = [[str(c).replace("|", "/").replace("\n", " ") for c in (row[0], row[2], row[5], row[6], row[7], row[8])] for row in table]
     rows = ["| " + " | ".join(row) + " |" for row in short]
@@ -721,7 +722,7 @@ def main():
     videos, creators = videos_from(links)
     guess = [read_link((URL.findall(link) or [link.strip()])[0]) for link in args.creator]
     listing = {c[0] for c in creators} | {g[0] for g in guess if g}
-    halted, store, pages = None, None, []
+    halted, store = None, None
     try:
         if not quoting or (args.out / ".progress.sqlite3").exists():
             store = Store(args.out, args.max_spend)
@@ -736,27 +737,33 @@ def main():
             for request, answer, sent in store.db.execute("select request, answer, sent from asked where request like '[%'").fetchall():
                 if json.loads(request)[0] in lists or (json.loads(answer)["code"] != "ok" if answer else time.time() - sent > KEEP):
                     store.forget(request)
-        for link in [*args.creator, *creators]:
-            url = link if isinstance(link, str) else link[2] or ":".join((link[0], *link[1].values()))
-            try:
-                who = creator_of(api, link) if isinstance(link, str) else link
-                known = {(v["platform"], v["id"]) for v in videos}
-                videos += [v for v in list_creator(api, *who, args.latest) if (v["platform"], v["id"]) not in known]
-            except Unasked:
-                platform, kind, _, url = read_link((URL.findall(link) or [link.strip()])[0]) if isinstance(link, str) else (link[0], "creator", None, url)
-                url = url or link
-                p = PLATFORMS[platform]
-                page = api.price(p["list"])["max_charge"]
-                find = Decimal(0) if kind == "creator" else page if kind == "short" and p.get("list_url") else api.price(p["detail"])["max_charge"]
-                pages.append((page, find))
-                print(say(f"{label(platform)} · {url}：列作品每页 {usd(page)}" + (f"，先查是谁 {usd(find)}" if find else "") + f"，再转最近 {args.latest} 条",
-                          f"{label(platform)} · {url}: {usd(page)} for each page of the list" + (f", {usd(find)} to find whose it is" if find else "") + f", then the latest {args.latest} videos"))
-                videos += [blank(platform, "", {"id": f"?{len(pages)}-{n}"}, listed=True) for n in range(args.latest)]
-            except (Later, OverCap) as error:
-                why = str(error) if isinstance(error, Later) else say("到上限了", "spending limit reached")
-                videos.append(blank(None, url, status="later", why=say("作品列表没取到：", "could not list the videos: ") + why))
-                print(f"{url}: {why}")
-        quote(api, videos, args.captions, args.max_spend, store.total(settled=True) if store else Decimal(0), pages)
+        single = videos
+        for dry in (True, False):  # 先只读价格和取过的，把最多花多少报出来，才开始花钱
+            api.quoting, videos, pages = dry, list(single), []
+            for link in [*args.creator, *creators]:
+                url = link if isinstance(link, str) else link[2] or ":".join((link[0], *link[1].values()))
+                try:
+                    who = creator_of(api, link) if isinstance(link, str) else link
+                    known = {(v["platform"], v["id"]) for v in videos}
+                    videos += [v for v in list_creator(api, *who, args.latest) if (v["platform"], v["id"]) not in known]
+                except Unasked:
+                    platform, kind, _, url = read_link((URL.findall(link) or [link.strip()])[0]) if isinstance(link, str) else (link[0], "creator", None, url)
+                    url = url or link
+                    p = PLATFORMS[platform]
+                    page = api.price(p["list"])["max_charge"]
+                    find = Decimal(0) if kind == "creator" else page if kind == "short" and p.get("list_url") else api.price(p["detail"])["max_charge"]
+                    pages.append((page, find))
+                    print(say(f"{label(platform)} · {url}：列作品每页 {usd(page)}" + (f"，先查是谁 {usd(find)}" if find else "") + f"，再转最近 {args.latest} 条",
+                              f"{label(platform)} · {url}: {usd(page)} for each page of the list" + (f", {usd(find)} to find whose it is" if find else "") + f", then the latest {args.latest} videos"))
+                    videos += [blank(platform, "", {"id": f"?{len(pages)}-{n}"}, listed=True) for n in range(args.latest)]
+                except (Later, OverCap) as error:
+                    why = str(error) if isinstance(error, Later) else say("到上限了", "spending limit reached")
+                    videos.append(blank(None, url, status="later", why=say("作品列表没取到：", "could not list the videos: ") + why))
+                    print(f"{url}: {why}")
+            quote(api, videos, args.captions, args.max_spend, store.total(settled=True) if store else Decimal(0), pages)
+            if quoting or not pages:
+                break
+            print(say("\n先列作品，再按实际的条数和长度重报一次。", "\nListing the videos first; the quote is then made again from what is there."))
         if not key:
             print(say(f"领 Key，免费试用最多 333 次，不用绑卡：{sign_up}\n自己填进 .env 的 DATAXAPI_API_KEY= 后面，再跑同一条命令。",
                       f"Get a key, free trial of up to 333 calls, no card: {sign_up}\nPut it in .env after DATAXAPI_API_KEY= yourself, then run the same command."))
@@ -765,6 +772,7 @@ def main():
             print(say("以上是报价，还没转，没花钱。去掉 --plan 再跑就开始。", "This is the quote: nothing was transcribed, nothing spent. Run it again without --plan to start."))
             return 0
         print()
+        api.quoting = False
         halted = run(api, videos, args.captions, args.parallel, lambda: save(videos, args.out, args.srt))
     except Stop as error:
         halted = str(error)

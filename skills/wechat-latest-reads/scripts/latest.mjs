@@ -5,7 +5,7 @@
 //
 //   node latest.mjs --ids gh_a:名字,gh_b [--names 36氪,虎嗅] [--urls <文章链接>,…] [--days 7] [--per-account 10] [--plan] [--max-spend 1] [--out reads.csv]
 import { writeFileSync } from "node:fs";
-import { connect, usd } from "./dataxapi.mjs";
+import { connect, csvLine, usd } from "./dataxapi.mjs";
 
 const SOURCE = "skill.wechat-latest-reads";
 const args = process.argv.slice(2);
@@ -86,8 +86,7 @@ for (const url of URLS) {
 }
 
 const cols = ["account", "account_id", "published_at", "position", "title", "views", "likes", "recommends", "shares", "favorites", "comments", "url"];
-const esc = (v) => (/[",\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : String(v));
-writeFileSync(OUT, "﻿" + [cols.join(","), ...rows.map((r) => cols.map((c) => esc(r[c] ?? "")).join(","))].join("\n"));
+writeFileSync(OUT, "﻿" + [cols, ...rows.map((r) => cols.map((c) => r[c]))].map(csvLine).join("\n"));
 const fetched = new Date().toISOString();
 const cell = (s) => String(s ?? "").replace(/\|/g, "／");
 const L = [count ? `# 公众号最新文章和阅读数（最近 ${DAYS} 天）` : "# 公众号文章阅读数", "", `${count ? `${accounts.length} 个号，` : ""}${rows.length} 篇文章。本次花费 ${usd(dx.spent)}。表格也存成了 ${OUT}（Excel 可直接打开）。`, "",

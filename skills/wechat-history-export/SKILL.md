@@ -1,6 +1,6 @@
 ---
 name: wechat-history-export
-version: 1.0.3
+version: 1.0.4
 description: "导出某公众号全部历史文章到表格：从最新一篇往回翻到最早一篇（或到指定日期），标题、摘要、发布时间、头条/次条、链接、封面，存成 CSV，Excel 直接打开；可选再补阅读数、正文。用户说“导出这个公众号的所有历史文章”“公众号历史文章查看”“把某公众号全部文章列成表”“公众号文章批量下载/采集”“备份公众号文章列表”时使用。不用登录公众号，按次付费，失败不扣费。 Export a WeChat Official Account's whole article history to a spreadsheet: page back from the newest article to the first (or to a date) with title, digest, time, lead or secondary slot, link and cover, saved as CSV for Excel; reads and full text can be added. Use when the user wants all past articles of an Official Account listed, exported, archived or downloaded. No WeChat login; pay per call, failed calls are free."
 metadata: {"openclaw":{"primaryEnv":"DATAXAPI_API_KEY","envVars":[{"name":"DATAXAPI_API_KEY","required":false,"description":"DataXAPI API key. Needed to make calls; reading prices works without it."}],"requires":{"bins":["node"]},"homepage":"https://dataxapi.com/zh/?ref=skill.wechat-history-export"}}
 ---

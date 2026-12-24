@@ -252,6 +252,35 @@ test("公众号阅读数：按名字、按文章链接，短链接先换成长�
   assert.match(lines[1], /^test,gh_000000000000,.*,第 1 篇,100,2,5,/);
 });
 
+test("表格里以 = + - @ 开头的文字按文字显示，别的照原样", async (t) => {
+  const TEXTS = ["=1+1", " =1+1", "\t+SUM(1)", "-好看", "@小王 看这个", "＝1+1", "=A,\"B\"\n第二行", "\r=1", "-5", "+1.5", "第一行\r\n第二行", "买了, \"真香\"", "3-2=1", "a@b.com"];
+  const same = (text) => TEXTS.indexOf(text) >= 8;
+  const read = (path) => { // 一个小的 CSV 读法：引号里的逗号和换行算文字
+    const rows = [[]];
+    for (const [, quoted, plain, end] of readFileSync(path, "utf8").slice(1).matchAll(/(?:"((?:[^"]|"")*)"|([^",\n]*))(,|\n|$)/g)) {
+      rows.at(-1).push(quoted?.replaceAll('""', '"') ?? plain);
+      if (end === "\n") rows.push([]);
+      if (end === "") break;
+    }
+    return rows.filter((row) => row.length > 1);
+  };
+  const fake = await service(t, ({ path, params }) => {
+    if (path.endsWith("/articles/list")) return ok({ items: TEXTS.map((title, n) => ({ ...article(n + 1), title, text: title })) });
+    if (path.endsWith("/comments/list")) return ok({ items: TEXTS.map((text, n) => ({ id: `${n}`, text, author: { name: text }, metrics: { likes: -1, comments: 0 } })) });
+    return ok({ item: { metrics: { views: 100, likes: 2 } } });
+  });
+  const base = `http://127.0.0.1:${fake.port}`;
+  for (const [name, columns, more] of [["wechat-latest-reads", [4], ["--per-account", "20"]], ["wechat-history-export", [5, 6], []], ["comments-sentiment-export", [4], []]]) {
+    const got = await run(name, [...SCRIPTS[name], ...more, "--out", "t.csv"], { base, key: "secret" });
+    assert.equal(got.status, 0, got.said);
+    const rows = read(join(got.work, "t.csv")).slice(1);
+    assert.equal(rows.length, TEXTS.length, name);
+    for (const column of columns) assert.deepEqual(rows.map((row) => row[column]), TEXTS.map((text) => (same(text) ? text : `'${text}`)), name);
+    if (name === "comments-sentiment-export") assert.ok(rows.every((row) => row[6] === "-1"));
+    if (name === "wechat-history-export") assert.match(got.said, new RegExp(`表里共 ${TEXTS.length} 篇`));
+  }
+});
+
 test("过了上限不跑；余额不够马上停", async (t) => {
   const fake = await service(t, () => ({ code: "insufficient_balance", message_zh: "余额不够", charged: false, retry: "after_fix", top_up_url: "https://example.com/top-up" }));
   const base = `http://127.0.0.1:${fake.port}`;

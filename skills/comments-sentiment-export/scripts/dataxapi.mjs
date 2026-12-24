@@ -93,3 +93,12 @@ export function connect(source) {
     },
   };
 }
+
+// One line of a CSV. A spreadsheet runs text that begins with = + - @ as a formula, also after a space or a tab: such text
+// gets a ' in front and shows as text. Numbers, also numbers written as text, stay as they are.
+const cell = (value) => {
+  const text = String(value ?? "");
+  const safe = typeof value === "string" && /^\s*[=+\-@＝＋－＠]/.test(text) && !/^[+-]?\d+(\.\d+)?$/.test(text) ? `'${text}` : text;
+  return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+};
+export const csvLine = (values) => values.map(cell).join(",");

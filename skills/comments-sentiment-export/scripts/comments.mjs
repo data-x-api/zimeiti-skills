@@ -6,7 +6,7 @@
 //                     [--pages 5] [--replies 10] [--sort latest|popular] [--max-spend 1] [--out comments.csv] [--plan]
 // --pages: pages of top-level comments per post; --replies: the replies of the K comments with the most replies.
 import { writeFileSync } from "node:fs";
-import { connect, usd } from "./dataxapi.mjs";
+import { connect, csvLine, usd } from "./dataxapi.mjs";
 
 const SOURCE = "skill.comments-sentiment-export";
 const CAPS = {
@@ -31,7 +31,7 @@ const dx = connect(SOURCE);
 // A post is given as a link (url) or an ID; WeChat articles only by link.
 const postParams = (p) => (/^https?:|\s/.test(p) || PLATFORM === "wechat_mp" ? { url: p } : { id: p });
 const most = Number((POSTS.length * (PAGES * (await dx.priceOf(LIST)) + REPLIES * (await dx.priceOf(REPLY)))).toFixed(6));
-console.log(`计划：${POSTS.length} 条内容，每条最多 ${PAGES} 页评论（约 ${PLATFORM === "xiaohongshu" ? 10 : 20} 条一页），回复最多的 ${REPLIES} 条评论各取一次回复。最多花 $${most}（价格读自线上目录）。`);
+console.log(`计划：${POSTS.length} 条内容，每条最多 ${PAGES} 页评论（约 ${PLATFORM === "xiaohongshu" ? 10 : 20} 条一页），回复最多的 ${REPLIES} 条评论各取一次回复。最多花 $${most}（价格读自线上目录）。表里每条有：评论编号、作者昵称、正文、点赞、回复数、时间、IP 属地，都是平台公开显示的。`);
 dx.ready(PLAN, "comments-sentiment-export.csv");
 if (most > MAX_SPEND) { console.error(`最多可能花 $${most}，超过 --max-spend ${MAX_SPEND}：告诉用户，他同意后用 --max-spend ${most} 再跑。`); process.exit(2); }
 
@@ -66,8 +66,7 @@ outer: for (const post of POSTS) {
 }
 
 const cols = ["post", "level", "comment_id", "parent_id", "author", "text", "likes", "replies", "published_at", "ip_location"];
-const esc = (v) => (/[",\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : String(v));
-writeFileSync(OUT, "﻿" + [cols.join(","), ...rows.map((r) => cols.map((c) => esc(r[c] ?? "")).join(","))].join("\n"));
+writeFileSync(OUT, "﻿" + [cols, ...rows.map((r) => cols.map((c) => r[c]))].map(csvLine).join("\n"));
 const n = (lvl) => rows.filter((r) => r.level === lvl).length;
 console.log([
   `# 评论导出 · ${PLATFORM}`, "",
