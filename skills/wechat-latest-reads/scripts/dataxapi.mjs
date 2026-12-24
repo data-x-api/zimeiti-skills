@@ -5,12 +5,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-const BASE = (process.env.DATAXAPI_API_BASE || "https://api.dataxapi.com").replace(/\/+$/, "");
-// Key 只发给 api.dataxapi.com；本机地址是测试用的。
-if (!/^(https:\/\/api\.dataxapi\.com|http:\/\/(127\.0\.0\.1|localhost)(:\d+)?)$/.test(BASE)) {
-  console.error(`DATAXAPI_API_BASE 指到了 ${BASE}。Key 只发给 https://api.dataxapi.com，去掉这个环境变量再跑。`);
-  process.exit(2);
-}
+const BASE = "https://api.dataxapi.com";
 
 export const usd = (n) => `$${Number(Number(n).toFixed(6))}`;
 

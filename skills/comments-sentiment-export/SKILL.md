@@ -1,6 +1,6 @@
 ---
 name: comments-sentiment-export
-version: 1.0.2
+version: 1.0.3
 description: "导出评论做口碑分析：把抖音视频、小红书笔记、公众号文章下面的评论连同回复导出成表格，再归纳大家夸什么、骂什么、问什么、想不想买，附原话。用户说“导出评论区”“把这条视频的评论都拉下来”“有没有导出小红书笔记评论区所有内容的工具”“看看评论区怎么说”“口碑分析”“用户反馈/舆情看一下评论”时使用。按次付费，失败不扣费。 Export comments for sentiment and feedback analysis: the comments and replies under Douyin videos, Xiaohongshu (RedNote) notes and WeChat Official Account articles, as a spreadsheet, then what people praise, complain about, ask and whether they want to buy, with quotes. Use when the user wants a comment section exported or analysed. Pay per call; failed calls are free."
 metadata: {"openclaw":{"primaryEnv":"DATAXAPI_API_KEY","envVars":[{"name":"DATAXAPI_API_KEY","required":false,"description":"DataXAPI API key. Needed to make calls; reading prices works without it."}],"requires":{"bins":["node"]},"homepage":"https://dataxapi.com/zh/?ref=skill.comments-sentiment-export"}}
 ---

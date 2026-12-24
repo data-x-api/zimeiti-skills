@@ -78,8 +78,7 @@ PLATFORMS = {
         "list": "wechat_channels.users.videos.list", "detail": "wechat_channels.videos.get", "author": "id",
     },
 }
-BASE = os.environ.get("DATAXAPI_API_BASE", "https://api.dataxapi.com").rstrip("/") + "/v1/"
-OURS = re.compile(r"(?:https://api\.dataxapi\.com|http://(?:127\.0\.0\.1|localhost)(?::\d+)?)/v1/")  # Key 只发给这里；本机地址是测试用的
+BASE = "https://api.dataxapi.com/v1/"
 SOURCE = "skill.account-videos-to-text"
 HERE = Path(__file__).resolve().parent
 KEEP = 23 * 3600  # 同一个请求编号 24 小时内重发不会扣第二次；留一小时余量
@@ -717,9 +716,6 @@ def main():
     if not links and not args.creator:
         parser.error(say("给几条视频链接，或 --creator 加主页链接", "give some video links, or --creator with a page link"))
 
-    if not OURS.fullmatch(BASE):
-        sys.exit(say(f"DATAXAPI_API_BASE 指到了 {BASE[:-4]}。Key 只发给 https://api.dataxapi.com，去掉这个环境变量再跑。",
-                     f"DATAXAPI_API_BASE points to {BASE[:-4]}. The key only goes to https://api.dataxapi.com: unset it and run again."))
     key = find_key()
     quoting = args.plan or not key  # 只报价：只读价格和这个文件夹里已经取过的，不发收费请求
     videos, creators = videos_from(links)

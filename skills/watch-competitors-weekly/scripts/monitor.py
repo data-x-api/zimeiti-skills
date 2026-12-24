@@ -34,7 +34,7 @@ from http.client import HTTPException
 from itertools import groupby
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import quote_plus, urlencode, urlsplit
+from urllib.parse import quote_plus, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 HOUR, DAY = 3600, 86400
@@ -206,7 +206,7 @@ METRICS_EN = {"likes": "likes", "comments": "comments", "favorites": "saves", "s
 KINDS = {"新发": "New", "涨得快": "Growing fast", "改了标题": "Title changed", "重点文章的阅读数": "Reads of priority articles",
          "盯着的作品": "Posts you follow", "时间不明": "No publish time", "补录": "Found late"}
 
-BASE = os.environ.get("DATAXAPI_API_BASE", "https://api.dataxapi.com").rstrip("/") + "/v1/"
+BASE = "https://api.dataxapi.com/v1/"
 SOURCE = "skill.watch-competitors-weekly"
 ASK = "还没换成编号"
 ENGLISH = False  # 名单第一个 [标题] 是英文，就全用英文
@@ -305,17 +305,8 @@ class Stay(HTTPRedirectHandler):
         return None
 
 
-def ours(url):
-    """Key 只发给 DataXAPI 自己的域名；测试时可以是本机。"""
-    where = urlsplit(url)
-    return (where.scheme, where.netloc) == ("https", "api.dataxapi.com") or where.scheme in ("http", "https") and where.hostname in ("127.0.0.1", "localhost")
-
-
 def http(url, headers=None, data=None, timeout=120):
     keyed = "Authorization" in (headers or {})
-    if keyed and not ours(url):
-        raise Stop(T("DATAXAPI_API_BASE 指向的不是 https://api.dataxapi.com，Key 没有发出去。删掉这个环境变量再跑",
-                     "DATAXAPI_API_BASE does not point to https://api.dataxapi.com, so your key was not sent. Remove that variable and run again"))
     try:
         with (build_opener(Stay).open if keyed else urlopen)(Request(url, data=data, headers=headers or {}), timeout=timeout) as response:
             return response.status, response.read()

@@ -97,14 +97,30 @@ const folder = () => {
   writeFileSync(join(work, "watchlist.txt"), "[抖音 账号]\nhttps://www.douyin.com/user/MS4wLjABAAAAx\n[TikTok 账号]\n@starbucks\n");
   return work;
 };
-function run(name, args, { base, key, work = folder() }) {
-  const env = { PATH: process.env.PATH, HOME: work, no_proxy: "*", PYTHONDONTWRITEBYTECODE: "1", PYTHONIOENCODING: "utf-8", DATAXAPI_API_BASE: base, ...(key ? { DATAXAPI_API_KEY: key } : {}) };
-  return new Promise((done) => {
-    const child = spawn(args[0].endsWith(".py") ? "python3" : process.execPath, [join(ROOT, "skills", name, "scripts", args[0]), ...args.slice(1)], { cwd: work, env });
+// The scripts have no switch for tests: their requests to api.dataxapi.com are turned to `base` in the process, before the script starts.
+// A request to anywhere else fails the run.
+const SWAP_NODE = `data:text/javascript,${encodeURIComponent(`const real = fetch; globalThis.fetch = (url, more) => {
+  if (!String(url).startsWith("https://api.dataxapi.com/v1/")) { console.error("asked " + url); process.exit(99); }
+  return real(String(url).replace("https://api.dataxapi.com", process.env.TEST_SERVICE), more);
+};`)}`;
+const SWAP_PYTHON = `import os, runpy, sys, urllib.request as u
+real = u.Request
+def swapped(url, *rest, **more):
+    if not url.startswith("https://api.dataxapi.com/v1/"):
+        print("asked", url, flush=True); os._exit(99)
+    return real(url.replace("https://api.dataxapi.com", os.environ["TEST_SERVICE"]), *rest, **more)
+u.Request = swapped
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")`;
+function run(name, args, { base, key, work = folder(), env: extra = {} }) {
+  const env = { PATH: process.env.PATH, HOME: work, no_proxy: "*", PYTHONDONTWRITEBYTECODE: "1", PYTHONIOENCODING: "utf-8", TEST_SERVICE: base, ...extra, ...(key ? { DATAXAPI_API_KEY: key } : {}) };
+  return new Promise((done, fail) => {
+    const [program, ...swap] = args[0].endsWith(".py") ? ["python3", "-c", SWAP_PYTHON] : [process.execPath, "--import", SWAP_NODE];
+    const child = spawn(program, [...swap, join(ROOT, "skills", name, "scripts", args[0]), ...args.slice(1)], { cwd: work, env });
     let said = "";
     child.stdout.on("data", (chunk) => (said += chunk));
     child.stderr.on("data", (chunk) => (said += chunk));
-    child.on("close", (status) => done({ status, said, work, made: files(work).map((file) => file.slice(work.length + 1)).filter((file) => file !== "watchlist.txt") }));
+    child.on("close", (status) => (status === 99 ? fail(new Error(said)) : done({ status, said, work, made: files(work).map((file) => file.slice(work.length + 1)).filter((file) => file !== "watchlist.txt") })));
   });
 }
 const quote = (args) => (args[0] === "monitor.py" ? args.map((x) => (x === "run" ? "plan" : x)) : [...args, "--plan"]);
@@ -155,16 +171,15 @@ test("有 Key 只报价：不问收费接口", async (t) => {
   assert.deepEqual(fake.paid(), []);
 });
 
-test("地址指到别处：直接停下，不发 Key", async (t) => {
-  const fake = await service(t);
-  for (const base of [`http://0.0.0.0:${fake.port}`, "https://api.dataxapi.com.example.com", `https://api.dataxapi.com@127.0.0.1:${fake.port}`]) {
-    await each(EVERY, async (name, args) => {
-      const got = await run(name, args, { base, key: "secret" });
-      assert.notEqual(got.status, 0, `${name} ${base}: ${got.said}`);
-      assert.doesNotMatch(got.said, /secret/, name);
-    });
-  }
-  assert.deepEqual(fake.asked.filter((one) => one.key), []);
+test("接口地址是写死的：环境变量改不了", async (t) => {
+  const [fake, other] = [await service(t), await service(t)];
+  await each(EVERY, async (name, args) => {
+    const got = await run(name, quote(args), { base: `http://127.0.0.1:${fake.port}`, key: "secret", env: { DATAXAPI_API_BASE: `http://127.0.0.1:${other.port}` } });
+    assert.match(got.said, /最多.*\$0\.\d/, name);
+    assert.doesNotMatch(got.said, /secret/, name);
+  });
+  assert.ok(fake.asked.length > 0);
+  assert.deepEqual(other.asked, []);
 });
 
 test("跳转到别的域名：不跟过去，那边收不到 Key", async (t) => {

@@ -1,6 +1,6 @@
 ---
 name: account-videos-to-text
-version: 1.0.3
+version: 1.0.4
 description: "视频批量转文字：贴一批视频链接，或给一个博主取最近几十条，每条出一份带时间的逐字稿（文案提取），另有一张总表和一份合集，方便拆文案、做选题库、喂给 AI。支持小红书、B 站、抖音、快手、视频号、TikTok、YouTube，几个平台的链接可以混着贴。先报价再转，花多少有上限，断了接着跑不重复扣费。用户说“把这个博主的视频全部转成文字”“提取这个号所有视频的文案”“小红书视频转文字”“B 站视频提取文案”“视频号/抖音视频转文字稿”“批量文案提取”“逐字稿”“TikTok transcript”“YouTube 字幕批量导出”时使用。按次付费，失败不收费。 Bulk video transcripts: paste a list of video links or name a creator and take their latest videos; one timed transcript per video, a table and one combined file. YouTube, TikTok, Bilibili, Douyin, Xiaohongshu (RedNote), Kuaishou and WeChat Channels, mixed in one list. Quotes the price first, stops at a limit, resumes without paying twice. Use when the user wants video links or an account's videos as text, bulk captions or script extraction. Failed calls are not charged."
 metadata: {"openclaw":{"primaryEnv":"DATAXAPI_API_KEY","envVars":[{"name":"DATAXAPI_API_KEY","required":false,"description":"DataXAPI API key. Needed to make calls; quoting works without it."}],"requires":{"anyBins":["python3","py"]},"homepage":"https://dataxapi.com/zh/?ref=skill.account-videos-to-text"}}
 ---
