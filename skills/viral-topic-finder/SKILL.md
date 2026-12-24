@@ -1,6 +1,6 @@
 ---
 name: viral-topic-finder
-version: 1.0.1
+version: 1.0.2
 description: "小红书、抖音找爆款选题：按关键词或赛道找低粉爆款（粉丝不多但点赞很高的内容）、看热榜和热点、关键词下最近一周最火的内容，整理成选题表和 3–5 个可以直接做的选题。用户说“找爆款选题”“低粉爆款”“小红书最近什么火”“抖音热榜/热点”“这个赛道有什么爆款”“给我几个选题灵感”“对标爆文”时使用。按次付费，失败不扣费。 Find viral topics on Xiaohongshu (RedNote) and Douyin: low-follower breakout posts (few followers, many likes) for a keyword or niche, hot lists and trends, and the week's most-liked posts for a keyword, turned into a topic table and 3–5 ready-to-make topic ideas. Use when the user asks for viral or trending content ideas, low-follower hits, what is hot on Xiaohongshu or Douyin. Pay per call; failed calls are free."
 metadata: {"openclaw":{"primaryEnv":"DATAXAPI_API_KEY","envVars":[{"name":"DATAXAPI_API_KEY","required":false,"description":"DataXAPI API key. Needed to make calls; reading prices works without it."}],"requires":{"anyBins":["dataxapi","npm"]},"homepage":"https://dataxapi.com/zh/?ref=skill.viral-topic-finder"}}
 ---
@@ -29,7 +29,7 @@ metadata: {"openclaw":{"primaryEnv":"DATAXAPI_API_KEY","envVars":[{"name":"DATAX
 
 每个接口的价格从线上读，不要凭记忆：`dataxapi show <接口> --json`，看 `capability.pricing.max_charge`（一次最多扣多少）。2026-12 的价格下，一个关键词两个平台全做一遍约 $0.15–0.25；只做抖音约 $0.05。
 
-**先问，再花钱**：把要调哪几个接口、各几次、合计最多多少告诉用户，他同意了再调；中途要多调，再问一次。
+**先问，再花钱**：把要搜哪几个词、会发给 DataXAPI 的哪几个接口、各查什么、各几次、合计最多多少告诉用户（比如：“露营”这个词会发给 DataXAPI，在小红书和抖音各搜一页，2 次，最多 $0.04），他同意了再调，用户没确认的不发；中途要多调或换词，再问一次。
 
 每次调用都带 `--max-price <读到的价格> --source skill.viral-topic-finder --out <文件>.json`。结果存在当前文件夹的 `<文件>.json` 里，读文件就行，不要重复调同一个；除此之外不往别处存、不往别处发。
 

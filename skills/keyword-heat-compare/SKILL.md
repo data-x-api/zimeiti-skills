@@ -1,6 +1,6 @@
 ---
 name: keyword-heat-compare
-version: 1.0.1
+version: 1.0.2
 description: "关键词热度对比：投放或选题前，比几个词在抖音（巨量算数指数）、小红书（蒲公英搜索指数）上的热度，逐日走势、近 30 天日均、比上一期和去年同期涨跌、相关词，给出该押哪个词。用户说“这几个词哪个热度高”“投放前看看关键词热度”“巨量算数指数查一下”“小红书指数/搜索指数”“关键词趋势对比”“这个词最近是涨还是跌”时使用。按次付费，失败不扣费。 Keyword heat comparison: before ads or content, compare keywords' daily index on Douyin (Juliang Suanshu) and Xiaohongshu (PGY search index): trend, 30-day daily average, change against the previous period and a year ago, related keywords, and which keyword to back. Use when the user asks which keyword is hotter, keyword trends, Douyin index or Xiaohongshu index. Pay per call; failed calls are free."
 metadata: {"openclaw":{"primaryEnv":"DATAXAPI_API_KEY","envVars":[{"name":"DATAXAPI_API_KEY","required":false,"description":"DataXAPI API key. Needed to make calls; reading prices works without it."}],"requires":{"anyBins":["dataxapi","npm"]},"homepage":"https://dataxapi.com/zh/?ref=skill.keyword-heat-compare"}}
 ---
@@ -38,7 +38,7 @@ metadata: {"openclaw":{"primaryEnv":"DATAXAPI_API_KEY","envVars":[{"name":"DATAX
 
 `dataxapi show <接口> --json` 的 `capability.pricing.max_charge` 是一次最多扣多少。2026-12 的价格下：抖音 5 个词一次很便宜（约 $0.006）；小红书一个词一次约 $0.04；相关词每词一次。
 
-**先问，再花钱**：把要调哪几个接口、各几次、合计最多多少告诉用户，他同意了再调；中途要多调，再问一次。
+**先问，再花钱**：把要查哪几个词、会发给 DataXAPI 的哪几个接口、各查什么、各几次、合计最多多少告诉用户（比如：“露营、徒步”这两个词会发给 DataXAPI，查抖音近 30 天的搜索指数，1 次，最多 $0.006），他同意了再调，用户没确认的不发；中途要多调或换词，再问一次。
 
 每次调用带 `--max-price <读到的价格> --source skill.keyword-heat-compare --out <文件>.json`。结果存在当前文件夹的 `<文件>.json` 里，读文件就行，不要重复调同一个；除此之外不往别处存、不往别处发。
 

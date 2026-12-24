@@ -1,6 +1,6 @@
 ---
 name: creator-report
-version: 1.0.1
+version: 1.0.2
 description: "达人报告：给一个或几个抖音（星图）、小红书（蒲公英）达人，出一份投放前的报告：各类合作报价、粉丝画像（性别、年龄、地域、城市级别、兴趣）、近期作品表现（播放/阅读、点赞、完播率、互动率）、预估 CPM 和阅读成本、商单比例，最后给值不值得投的结论。用户说“查一下这个达人的报价”“星图报价/粉丝画像”“蒲公英博主数据”“达人报告”“这个博主值不值得投”“帮我对比这几个达人”时使用。按次付费，失败不扣费。 Creator report for Douyin (Xingtu) and Xiaohongshu (PGY) creators before a sponsorship: rate card for each kind of sponsored post, audience by gender, age, region, city tier and interest, recent posts' views, likes, completion and engagement, estimated CPM and cost per read, share of sponsored posts, and a verdict. Use when the user asks for an influencer's rates, audience profile, performance, or to compare creators. Pay per call; failed calls are free."
 metadata: {"openclaw":{"primaryEnv":"DATAXAPI_API_KEY","envVars":[{"name":"DATAXAPI_API_KEY","required":false,"description":"DataXAPI API key. Needed to make calls; reading prices works without it."}],"requires":{"anyBins":["dataxapi","npm"]},"homepage":"https://dataxapi.com/zh/?ref=skill.creator-report"}}
 ---
@@ -38,7 +38,7 @@ metadata: {"openclaw":{"primaryEnv":"DATAXAPI_API_KEY","envVars":[{"name":"DATAX
 
 `dataxapi show <接口> --json` 的 `capability.pricing.max_charge`。一个达人一份报告要调 4–5 个接口。2026-12 的价格下，星图一份约 $0.06–0.1，蒲公英一份约 $0.2。几个达人对比就乘以人数。
 
-**先问，再花钱**：把要调哪几个接口、各几次、合计最多多少告诉用户，他同意了再调；中途要多调，再问一次。
+**先问，再花钱**：把要查哪几个达人、会发给 DataXAPI 的哪几个接口、各查什么、各几次、合计最多多少告诉用户（比如：这个达人的名字会发给 DataXAPI，查星图上的编号、资料、报价、粉丝画像和近期作品，共 5 次，最多 $0.056），他同意了再调，用户没确认的不发；中途要多调或换人，再问一次。
 
 每次调用带 `--max-price <读到的价格> --source skill.creator-report --out <文件>.json`。结果存在当前文件夹的 `<文件>.json` 里，读文件就行，不要重复调同一个；除此之外不往别处存、不往别处发。
 
