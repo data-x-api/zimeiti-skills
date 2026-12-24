@@ -1089,6 +1089,10 @@ class Monitor:
                     self.db.execute("insert or ignore into checks(run,obj,status,why) values(?,?,'没查',?)", (self.run, obj, T("停在它前面了", "the run stopped before it")))
         return files + [self.save_report([obj for obj, _ in targets])]
 
+    def unfinished(self):
+        """这一趟有没有没查完的，或者名单里还没对上的。有就不算成功，只看退出码的定时任务也知道没查齐。"""
+        return bool(self.unknown or self.one("select 1 from checks where run=? and status in ('没查全','没查')", self.run))
+
     def save_report(self, order):
         """先把日报写到本地，再把这次标成写完；推送在后面，推不出去只重推。"""
         markdown, push, table = self.report(order)
@@ -1526,7 +1530,7 @@ def main(argv=None):
         for file in monitor.go():
             print(file.read_text(encoding="utf-8"))
             print(T(f"日报：{file}\n表格：{file.with_suffix('.csv')}\n", f"Report: {file}\nTable: {file.with_suffix('.csv')}\n"))
-        return 1 if monitor.push()[1] or failed or monitor.stopped else 0
+        return 1 if monitor.push()[1] or failed or monitor.stopped or monitor.unfinished() else 0
     except (Stop, Miss) as error:
         print(error)
         return 1
