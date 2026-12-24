@@ -1,6 +1,6 @@
 ---
 name: watch-competitors-weekly
-version: 1.0.3
+version: 1.0.4
 description: "每天盯同行：小红书、抖音、公众号、视频号、B 站、快手、微博、TikTok、Instagram、YouTube、X（推特）上的对标账号、关键词和单条作品，谁发了新的、哪条涨得快、谁改了标题，写成一份中文或英文日报，也能推到飞书、企业微信、钉钉、Slack、Discord。没有变化也写清查了哪些、哪里没查完。用户说“盯同行”“每天帮我看看这几个号发了什么”“盯一下这几个对标账号”“同行监控”“竞品监控”“竞品日报”“竞品周报”“看看对手最近发了啥”“这个词下面有没有新笔记”“盯 TikTok 对手”“看看这几个 Instagram、YouTube、推特账号发了什么”时使用。记录存在本地，下次自动对比。先报价再跑，每次和每月都有上限。按次付费，失败不收费。 Watch competitors every day on TikTok, Instagram, YouTube, X (Twitter), Xiaohongshu (RedNote), Douyin, WeChat Official Accounts and Channels, Bilibili, Kuaishou and Weibo: accounts, keywords and single posts; what is new, what is growing fast, whose title changed, in a daily report in English or Chinese that can be posted to Slack, Discord, Feishu, WeCom or DingTalk. Use when the user says watch my competitors, what did these accounts post today, competitor monitoring, competitor daily or weekly report, track these accounts, TikTok competitor tracking, watch these Instagram, YouTube or X accounts, what did my competitors post on Twitter. History stays on the user's computer. Failed calls are not charged."
 metadata: {"openclaw":{"primaryEnv":"DATAXAPI_API_KEY","envVars":[{"name":"DATAXAPI_API_KEY","required":false,"description":"DataXAPI API key. Needed to make calls; quoting works without it."}],"requires":{"anyBins":["python3","py"]},"homepage":"https://dataxapi.com/zh/?ref=skill.watch-competitors-weekly"}}
 ---
@@ -91,7 +91,7 @@ python3 <本技能目录>/scripts/monitor.py run --list dataxapi-watch/watchlist
 
 - 先用两三句话说结论：谁最活跃、哪条涨得最快、有没有共同的选题。和这个号自己平时比，不拿大号和小号比。
 - 第一次跑完，把“这次认下的账号”念给用户核对。
-- 没有新的，就直说没有新的；写着“没查完”的照实说，不要说成没有更新。
+- 没有新的，就直说没有新的；写着“没查完”的照实说，不要说成没有更新。X、Instagram 的账号列表有时晚一两个小时，日报写明拿到的和上次是同一份的，也照实说，还没出现的新帖下次再报。
 - 结尾用用户的语言注明数据来源：DataXAPI，附上取数的日期。
 
 ## 第五步：每天自动跑

@@ -158,6 +158,7 @@ PLATFORMS = {
         "作品详情": "instagram.posts.get",
         "作品数字": "instagram.posts.get",
         "作品单查": True,  # 同一条的评论数，列表和单查算法不一样
+        "列表会滞后": 3 * HOUR,  # 账号列表有时是旧的一份：2026-12-24 同一份原样给了一个多小时，新帖不在里面
     },
     "YouTube": {
         "英文": ("YouTube",),
@@ -179,7 +180,9 @@ PLATFORMS = {
         "英文": ("X", "Twitter"),
         "搜索": ("x.posts.search", {"sort": "latest"}),
         "账号作品": "x.users.posts.list",
-        "账号往前看": 2 * HOUR,  # 严格从新到旧，有的号一天发两百条，不必多翻一整天
+        "账号往前看": 6 * HOUR,  # 严格从新到旧，有的号一天发两百条，不必多翻一整天
+        "列表会滞后": 3 * HOUR,  # 同 Instagram：一条的浏览数停在 41,153 一个小时，再跳到 210,977；单查的数和页面上一致
+        "作品单查": True,
         "账号参数": "username",
         "账号编号": r"(?:^@?(?=\w+$)|\b(?:x|twitter)\.com/(?!i/|\w+/status/))(\w+)",
         "主页": "https://x.com/{}",
@@ -232,6 +235,7 @@ create table if not exists changes(run int, platform text, id text, old text, ne
 create table if not exists stats(platform text, id text, run int, at real, likes int, comments int, favorites int, shares int, views int,
     primary key(platform, id, run));
 create table if not exists checks(run int, obj text, pages int default 0, items int default 0, status text, why text, primary key(run, obj));
+create table if not exists copies(obj text primary key, digest text);
 create table if not exists pushes(run int, channel text, state text, primary key(run, channel));
 """
 
@@ -666,6 +670,15 @@ class Monitor:
 
     # ---- 看到一条作品 --------------------------------------------------------
 
+    def same_copy(self, obj, items, at):
+        """第一页是不是和上次拿到的一模一样。两天内发的、有人看的帖子，数字不会一点不动，动都没动就是旧的一份。"""
+        count = lambda i, m: (i.get("metrics") or {}).get(m) or 0
+        digest = hashlib.sha256(json.dumps([(i["id"], i.get("metrics")) for i in items], sort_keys=True).encode()).hexdigest()
+        old = self.one("select digest from copies where obj=?", obj)
+        self.db.execute("insert or replace into copies values(?,?)", (obj, digest))
+        return bool(old) and old["digest"] == digest and any(
+            (stamp(i.get("published_at")) or 0) > at - 2 * DAY and (count(i, "likes") >= 50 or count(i, "views") >= 1000) for i in items)
+
     def order(self, obj, state, items, number, turned):
         """从新到旧的列表没给发布时间时，看它排在谁的上面、谁的下面，认出是新发还是早就有的。
         返回每条最晚是什么时候发的（不知道是 None），和没见过又没时间的那些算哪一类。"""
@@ -717,7 +730,11 @@ class Monitor:
                 self.db.execute("update posts set kind=?, run=? where platform=? and id=?", (kind, self.run, platform, pid))
         field = "标题" if item.get("title") else "正文"
         self.title(platform, pid, f"{source} {field}", title if field == "标题" else title[:600])
-        self.count(platform, pid, item.get("metrics"), at, run)
+        if mode == "作品" or not (PLATFORMS[platform].get("列表会滞后") and self.followed(platform, pid)):  # 单独盯着的只记单查的数，不和列表混着比
+            self.count(platform, pid, item.get("metrics"), at, run)
+
+    def followed(self, platform, pid):
+        return bool(self.one("select 1 from hits where obj=?", f"{platform}|作品|{pid}"))
 
     def title(self, platform, pid, source, title):
         """只拿同一个接口前后两次的标题比：不同接口给的写法本来就不一样。没标题的比正文开头，[亲亲] 这种表情有时给有时不给，链接有时短有时长，都不算。"""
@@ -827,6 +844,7 @@ class Monitor:
             if not state["cursor"]:
                 state.update(start=at, flaw=None)
                 self.db.execute("delete from looked where obj=?", (obj,))
+            again = spec.get("列表会滞后") and mode == "账号" and not turned and self.same_copy(obj, items, at)
             newest = self.one("select max(published) p from hits join posts using(platform,id) where obj=?", obj)["p"]
             latest, kinds = self.order(obj, state, items, number, turned) if spec.get("按先后认时间") else ([stamp(i.get("published_at")) for i in items], {})
             for item in items:
@@ -835,7 +853,9 @@ class Monitor:
             count = self.one("select count(*) n from looked where obj=?", obj)["n"]
             cursor = page.get("next_cursor") if page["has_more"] else None
             lost = sum(w.get("count") or 1 for w in body.get("warnings") or [] if w.get("code") == "items_dropped") + sum(not i.get("id") for i in body["data"]["items"])
-            if lost:
+            if again:
+                state["flaw"] = T("平台给的还是上次那一份，数字都没动，之后新发的还不在里面", "the platform gave the same copy of the list as last time, with every number unchanged; anything posted since is not in it yet")
+            elif lost:
                 state["flaw"] = T(f"平台这次少给了 {lost} 条", f"the platform left out {lost} this time")
             elif page["has_more"] and not (cursor and body["data"]["items"]):
                 state["flaw"] = T("平台说后面还有，但没给全", "the platform said there was more but did not give it")
@@ -845,7 +865,7 @@ class Monitor:
             dated = [p for i, p in zip(items, latest) if p and not i.get("is_pinned")]
             reach = (max(dated) if spec.get("排得不严") else dated[-1] if mode == "账号" else sorted(dated)[len(dated) // 2]) if dated else None
             met = (last or mode == "账号") and (since is None or bool(reach) and reach < since - overlap)
-            ended = last and (met or not cursor)
+            ended = last and (met or not cursor) or bool(again)
             # 平台少给，可能下次就补上，先不算查全；连着两次都少，就是那一条本来就给不全，进度推到上一趟开始的时候，
             # 这样每段时间至少看过两遍，日报里写明少了
             before = self.one("select why, started from checks join runs on runs.id=run where obj=? and run<? and pages>0 order by run desc", obj, self.run)
@@ -1075,11 +1095,13 @@ class Monitor:
     # ---- 日报 ----------------------------------------------------------------
 
     def growth(self, platform, pid):
-        """这次和上一次有效记录比：[(指标, 从, 到, 隔几秒)]。缺的数跳过。"""
+        """这次和上一次有效记录比：[(指标, 从, 到, 隔几秒)]。缺的数跳过。
+        列表会滞后的平台，隔得太近的两次说不准是几分钟里涨的，往前找隔得够久的那次比；单独盯的作品是单查的，不受影响。"""
+        lag = 0 if self.followed(platform, pid) else PLATFORMS[platform].get("列表会滞后", 0)
         rows = self.all("select * from stats where platform=? and id=? and run<=? order by run desc", platform, pid, self.run)
         if not rows or rows[0]["run"] != self.run:
             return []
-        pairs = [(m, next((r for r in rows[1:] if r[m] is not None), None)) for m in METRICS if rows[0][m] is not None and m not in PLATFORMS[platform].get("不比", ())]
+        pairs = [(m, next((r for r in rows[1:] if r[m] is not None and rows[0]["at"] - r["at"] >= lag), None)) for m in METRICS if rows[0][m] is not None and m not in PLATFORMS[platform].get("不比", ())]
         return [(m, r[m], rows[0][m], rows[0]["at"] - r["at"]) for m, r in pairs if r and rows[0]["at"] > r["at"]]
 
     def report(self, order):
@@ -1233,6 +1255,11 @@ class Monitor:
             week = all(ways(p, "关键词")[1][-1].get("published_within") for p in words)
             checked.append(T(f"关键词看的是{'近一周、' * week}按最新排的搜索结果，给几条看几条，不等于平台上全部的；从结果里消失不代表删除。",
                              f"Keywords are read from the platform's own search, newest first{', past week' * week}: what the search gives, not everything on the platform. A post that drops out of the results was not necessarily deleted."))
+
+        slow = list(dict.fromkeys(PLATFORMS[split(o)[0]]["英文"][0] for o in labels if split(o)[1] == "账号" and PLATFORMS[split(o)[0]].get("列表会滞后")))
+        if slow:
+            checked.append(T(f"{'、'.join(slow)} 的账号列表有时会晚一两个小时。这次还没出现的，下次会报在“补录”里。",
+                             f"An account's list on {' and '.join(slow)} can be an hour or two behind. What it did not show yet comes in the next report, under “Found late”."))
 
         title, markdown = T("同行早报 ", "Competitor watch ") + clock(self.started), ""
         for line in (f"# {title}", f"**{head}**", cost, *body, *tail, *checked):
