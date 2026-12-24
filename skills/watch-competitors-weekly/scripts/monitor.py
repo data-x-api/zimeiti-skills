@@ -472,6 +472,12 @@ class Monitor:
         """已扣的，加上还没收到回答、按最多算的。"""
         return sum((Decimal(r["charged"] or r["reserve"]) for r in self.all(f"select * from calls where {column}=? and key<>?", value, but)), Decimal(0))
 
+    def month(self):
+        """本月花了多少。没等到回答的还不知道扣没扣，另说，不混在里面。"""
+        this = clock(now(), "%Y-%m")
+        held = sum((Decimal(r["reserve"]) for r in self.all("select reserve from calls where month=? and state in ('sent','lost')", this)), Decimal(0))
+        return usd(self.spent("month", this) - held) + (T(f"（另有最多 {usd(held)} 没等到回答，先占着上限）", f" (and at most {usd(held)} more that got no answer, held against the limit)") if held else "")
+
     def waiting(self, target):
         return self.one("select * from calls where target=? and state='sent'", target)
 
@@ -1209,12 +1215,12 @@ class Monitor:
             head += T("，".join(done) + "。" * bool(done), " Checked: " * bool(done) + ", ".join(done) + "." * bool(done))
 
         waiting = self.all("select reserve from calls where run=? and state='sent'", run)
-        lost = self.all("select 1 from calls where run=? and state='lost'", run)
-        held = sum((Decimal(r["reserve"]) for r in waiting), Decimal(0))
-        cost = T("这次花了 ", "This run cost ") + usd(self.spent("run", run) - held)
+        lost = self.all("select reserve from calls where run=? and state='lost'", run)
+        held, gone = (sum((Decimal(r["reserve"]) for r in rows), Decimal(0)) for rows in (waiting, lost))
+        cost = T("这次花了 ", "This run cost ") + usd(self.spent("run", run) - held - gone)
         cost += T(f"，另有 {len(waiting)} 次没等到回答，最多 {usd(held)}，下次取回时记准", f", and {len(waiting)} more got no answer yet: at most {usd(held)}, settled when the next run fetches them") if waiting else ""
-        cost += T(f"（其中 {len(lost)} 次超过一天没等到回答，按最多算的）", f" ({len(lost)} of them got no answer for over a day and count at their most)") if lost else ""
-        month, cap = usd(self.spent("month", clock(now(), "%Y-%m"))), usd(self.settings["每月最多花"])
+        cost += T(f"，另有 {len(lost)} 次超过一天没等到回答，最多 {usd(gone)}，扣没扣在控制台的调用记录里看", f", and {len(lost)} more got no answer for over a day: at most {usd(gone)}, your console lists every call and what it was charged") if lost else ""
+        month, cap = self.month(), usd(self.settings["每月最多花"])
         cost += T(f"。本月 {month}，上限 {cap}。", f". This month: {month} of {cap}.")
 
         body, tail = [], []
@@ -1266,14 +1272,21 @@ class Monitor:
     # ---- 推送 ----------------------------------------------------------------
 
     def push(self):
-        """把写好还没推出去的日报推掉。返回有没有全推成功。"""
-        good = True
-        for row in self.all("select p.run, channel, push, started from pushes p join runs r on r.id=p.run where p.state='等' order by p.run, p.rowid"):
+        """把写好还没推出去的日报推掉。返回（推成几条，没推成几条），没推成的都说清为什么。"""
+        sent = failed = 0
+        for row in self.all("select p.run, channel, push, started, file from pushes p join runs r on r.id=p.run where p.state='等' order by p.run, p.rowid"):
             env, sender, channel = CHANNELS[row["channel"]]
             channel = T(row["channel"], channel)
             hook = os.environ.get(env)
-            if not hook or now() - row["started"] > 3 * DAY:
-                state = "没推"
+            if now() - row["started"] > 3 * DAY:
+                state, failed = "没推", failed + 1
+                print(T(f"{channel}没推成功：这份日报过了三天，不再推。它在 data/reports/{row['file']}.md",
+                        f"Not posted to {channel}: this report is more than three days old, so it is no longer posted. It is in data/reports/{row['file']}.md"))
+            elif not hook:
+                failed += 1
+                print(T(f"{channel}没推成功：没有找到群机器人地址 {env}。日报在 data/reports/{row['file']}.md。三天内在 .env 里填回地址，再运行 python3 monitor.py push 就会补推",
+                        f"Not posted to {channel}: {env} is not set. The report is in data/reports/{row['file']}.md. Put the address back in .env within three days and run python3 monitor.py push to post it"))
+                continue
             else:
                 try:
                     url, body = sender(hook, json.loads(row["push"]))
@@ -1286,15 +1299,15 @@ class Monitor:
                         code = raw.get("code", raw.get("errcode"))
                         if code != 0:
                             raise ValueError(f"{code} {raw.get('msg') or raw.get('errmsg')}")
-                    state = "推了"
+                    state, sent = "推了", sent + 1
                 except (OSError, ValueError, HTTPException, AttributeError) as error:
-                    good = False
+                    failed += 1
                     print(T(f"{channel}没推成功（{clean(error, 120)}）。日报已存在本地，下次运行先补推，不用重新花钱；现在就想补推：python3 monitor.py push",
                             f"Could not post to {channel} ({clean(error, 120)}). The report is saved, and the next run posts it first at no cost. To post it now: python3 monitor.py push"))
                     continue
             with self.db:
                 self.db.execute("update pushes set state=? where run=? and channel=?", (state, row["run"], row["channel"]))
-        return good
+        return sent, failed
 
     # ---- 先看花多少 ----------------------------------------------------------
 
@@ -1352,8 +1365,12 @@ class Monitor:
         month = self.spent("month", clock(now(), "%Y-%m"))
         cap = min(Decimal(str(self.settings["每次最多花"])), max(Decimal(0), Decimal(str(self.settings["每月最多花"])) - month))
         ceiling = cap if more else min(most, cap)
-        print(T(f"\n一般花 {usd(min(usual, cap))}，最多花 {usd(ceiling)}，到了就停。本月已花 {usd(month)}，上限 {usd(self.settings['每月最多花'])}。",
-                f"\nUsually {usd(min(usual, cap))}, at most {usd(ceiling)}, then it stops. Spent this month: {usd(month)} of {usd(self.settings['每月最多花'])}."))
+        print(T(f"\n一般花 {usd(min(usual, cap))}，最多花 {usd(ceiling)}，到了就停。本月已花 {self.month()}，上限 {usd(self.settings['每月最多花'])}。",
+                f"\nUsually {usd(min(usual, cap))}, at most {usd(ceiling)}, then it stops. Spent this month: {self.month()} of {usd(self.settings['每月最多花'])}."))
+        print(T(f"上面这些账号和作品的编号、链接或名字，还有关键词，会发给 DataXAPI 去查；名单里别的内容和群机器人地址不发。\n"
+                f"查到的标题（没标题的存正文）、作者、链接、时间和点赞这类数字，存在 {self.data}，一直留着，好和下次比。不想要了，删掉这个文件夹就行。",
+                f"The IDs, links or names of the accounts and posts above, and the keywords, are sent to DataXAPI to be looked up; nothing else in the list is, nor your webhooks.\n"
+                f"Titles (or the text, where there is no title), authors, links, times and counts are kept in {self.data} until you delete that folder, to compare with next time."))
         if os.environ.get("DATAXAPI_API_KEY"):
             status, body = self.free("account")
             if status == 200:
@@ -1471,21 +1488,22 @@ def main(argv=None):
         if args.command == "plan":
             monitor.plan()
             return 0
-        good = monitor.push()
+        sent, failed = monitor.push()
         if args.command == "push":
-            print(T("没推的都推完了", "Everything has been posted") if good else T("还有没推成功的", "Some could not be posted"))
-            return 0 if good else 1
+            print(T(f"推成了 {sent} 条，{failed} 条没推成，原因在上面", f"Posted: {sent}. Not posted: {failed}, for the reasons above") if failed
+                  else T(f"没推的都推完了，共 {sent} 条", f"Everything has been posted: {sent}") if sent else T("没有等着推的日报", "Nothing is waiting to be posted"))
+            return 1 if failed else 0
         if not monitor.one("select 1 from runs where state='open'") and monitor.idle():
             hours = f"{monitor.settings['几小时内不重查']:g}"
             print(T(f"{hours} 小时内刚查过，这次没重查，没花钱。日报在 data/reports/。一定要再查：加 --again",
                     f"Checked within {hours} hours, so not checked again and nothing spent. Reports are in data/reports/. To check anyway, add --again"))
-            return 0 if good else 1
+            return 1 if failed else 0
         if not monitor.one("select 1 from runs"):  # 头一次：先说清要查什么、最多花多少，再开始花钱；以后定时跑，不再说
             monitor.plan()
         for file in monitor.go():
             print(file.read_text(encoding="utf-8"))
             print(T(f"日报：{file}\n表格：{file.with_suffix('.csv')}\n", f"Report: {file}\nTable: {file.with_suffix('.csv')}\n"))
-        return 0 if monitor.push() and good and not monitor.stopped else 1
+        return 1 if monitor.push()[1] or failed or monitor.stopped else 0
     except (Stop, Miss) as error:
         print(error)
         return 1

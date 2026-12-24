@@ -1,6 +1,6 @@
 ---
 name: watch-competitors-weekly
-version: 1.0.6
+version: 1.0.7
 description: "每天盯同行：小红书、抖音、公众号、视频号、B 站、快手、微博、TikTok、Instagram、YouTube、X（推特）上的对标账号、关键词和单条作品，谁发了新的、哪条涨得快、谁改了标题，写成一份中文或英文日报，也能推到飞书、企业微信、钉钉、Slack、Discord。没有变化也写清查了哪些、哪里没查完。用户说“盯同行”“每天帮我看看这几个号发了什么”“盯一下这几个对标账号”“同行监控”“竞品监控”“竞品日报”“竞品周报”“看看对手最近发了啥”“这个词下面有没有新笔记”“盯 TikTok 对手”“看看这几个 Instagram、YouTube、推特账号发了什么”时使用。记录存在本地，下次自动对比。先报价再跑，每次和每月都有上限。按次付费，失败不收费。 Watch competitors every day on TikTok, Instagram, YouTube, X (Twitter), Xiaohongshu (RedNote), Douyin, WeChat Official Accounts and Channels, Bilibili, Kuaishou and Weibo: accounts, keywords and single posts; what is new, what is growing fast, whose title changed, in a daily report in English or Chinese that can be posted to Slack, Discord, Feishu, WeCom or DingTalk. Use when the user says watch my competitors, what did these accounts post today, competitor monitoring, competitor daily or weekly report, track these accounts, TikTok competitor tracking, watch these Instagram, YouTube or X accounts, what did my competitors post on Twitter. History stays on the user's computer. Failed calls are not charged."
 metadata: {"openclaw":{"primaryEnv":"DATAXAPI_API_KEY","envVars":[{"name":"DATAXAPI_API_KEY","required":false,"description":"DataXAPI API key. Needed to make calls; quoting works without it."}],"requires":{"anyBins":["python3","py"]},"homepage":"https://dataxapi.com/zh/?ref=skill.watch-competitors-weekly"}}
 ---
@@ -80,11 +80,14 @@ python3 <本技能目录>/scripts/monitor.py plan --list dataxapi-watch/watchlis
 python3 <本技能目录>/scripts/monitor.py run --list dataxapi-watch/watchlist.txt
 ```
 
-- `plan` 不花钱，把“最多花 $x”告诉用户，他同意了再 `run`；用户只问多少钱的，只跑 `plan`。价格是运行时从线上读的，别按记忆报。
+- `plan` 不花钱。把它说的三件事告诉用户，他同意了再 `run`；用户只问多少钱的，只跑 `plan`：
+  1. 这次最多花 $x，每次、每月的上限各是多少。价格是运行时从线上读的，别按记忆报。
+  2. 会发给 DataXAPI 的是哪些：要查的账号和作品的编号、链接或名字，以及关键词，用来查它们的新作品和数字；设置、重点词、群机器人地址不发。
+  3. 存在哪、存多久：看到过的每条作品的标题（没标题的存正文）、作者、链接、时间和数字，存在 `dataxapi-watch/data/`，只在他的电脑上，不会自动清理，不想要了删掉这个文件夹。
 - 花钱的上限写在名单的 `[设置]` 里：`每次最多花`（默认 0.5 美元）、`每月最多花`（默认 10 美元），到了就停。用户说了别的数，照他说的改，再跑。
 - 第一次只把现有内容记成起点，不当成新发；从第二次起报变化。
 - 要跑几分钟，查完一个打印一行。命令被超时掐断，**马上原样再跑一次**，会接着查。不要自己加 `--again`，那会把刚查过的再查一遍、再花一次钱。
-- 退出码 `1` 是没查完或没推成功，日报里写着是哪一个、为什么。没推成功的用 `push` 补推，不花钱。
+- 退出码 `1` 是没查完或没推成功，日报里写着是哪一个、为什么。没推成功的用 `push` 补推，不花钱，三天内有效；`push` 退出码 `0` 是全推成了或没有要推的，`1` 是有没推成的，屏幕上写着哪个群、为什么，照着告诉用户。
 
 ## 第四步：讲给用户听
 
@@ -97,9 +100,9 @@ python3 <本技能目录>/scripts/monitor.py run --list dataxapi-watch/watchlist
 
 ## 第五步：每天自动跑
 
-问用户要不要每天跑。能定时的 AI 工具，就建一个每天早上的任务，命令是上面 `run` 那一行；也可以用电脑自带的定时任务。那天电脑关着，下次跑会把中间的补上。想一周看一次也行，把定时改成每周一。
+问用户要不要每天跑。说清楚：他同意以后，每次都按这份名单查、在 `每次最多花` 和 `每月最多花` 之内花钱，不再逐次问；名单加了新的账号或关键词，先跑一次 `plan` 再问他。能定时的 AI 工具，就建一个每天早上的任务，命令是上面 `run` 那一行；也可以用电脑自带的定时任务。那天电脑关着，下次跑会把中间的补上。想一周看一次也行，把定时改成每周一。
 
-`dataxapi-watch/data/` 不要删，删了就没有“上次”可比。
+`dataxapi-watch/data/` 不要替用户删，删了就没有“上次”可比；他自己说不要了再删。
 
 ## 大约多少钱
 
