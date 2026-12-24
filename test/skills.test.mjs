@@ -1,7 +1,7 @@
 // 不联网的检查：node --test
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -30,7 +30,7 @@ test("每个技能都有 SKILL.md，名字和目录一致，有中文描述", ()
 test("调用都带 skill.<名字> 来源，官网链接都带 ref", () => {
   for (const name of SKILLS) {
     for (const file of files(join(ROOT, "skills", name))) {
-      const text = readFileSync(file, "utf8");
+      const text = readFileSync(file, "utf8").replaceAll("{T('zh/', '')}", "zh/");
       for (const source of text.matchAll(/(?:--source |SOURCE = ")([^\s"`]+)/g)) assert.equal(source[1], `skill.${name}`, file);
       for (const link of text.matchAll(/https:\/\/dataxapi\.com\/[^\s)"`>]*/g)) assert.match(link[0], /[?&]ref=/, `${file}: ${link[0]}`);
     }
@@ -59,101 +59,192 @@ test("脚本语法正确", () => {
   }
 });
 
-// A stand-in for the command line: prices are free to read, `balance` says whether there is a key, and every `call`
-// is written down (and refused), so a test sees whether anything that could be charged was asked for.
-const PYTHON = {
-  "account-videos-to-text": ["transcripts.py", "--plan", "https://www.douyin.com/video/7722296509961620770"],
-  "watch-competitors-weekly": ["monitor.py", "plan", "--list", "watchlist.txt"],
-};
+// A stand-in for the service on this computer: the price list is free, everything else is written down and answered from `answers`.
+const PRICING = { price: "0.02", max_charge: "0.02", per_minute: "0.0038" };
+const PRICED = ["tiktok.users.videos.list", "tiktok.users.get", "tiktok.videos.get", "tiktok.videos.search", "xiaohongshu.notes.search", "xiaohongshu.users.notes.list", "xiaohongshu.notes.get", "xiaohongshu.users.search", "xiaohongshu.users.get", "douyin.users.videos.list", "douyin.videos.search", "douyin.videos.get", "douyin.videos.metrics", "douyin.users.search", "douyin.users.get", "wechat.posts.search", "wechat.accounts.search", "wechat_mp.accounts.articles.list", "wechat_mp.articles.get", "wechat_mp.articles.metrics"];
+async function service(t, answer = () => ({ code: "ok", data: { items: [] }, meta: { billing: { amount: "0.02" } } })) {
+  const asked = [];
+  const server = createServer((request, response) => {
+    const url = new URL(request.url, "http://x");
+    const one = { path: url.pathname, params: Object.fromEntries(url.searchParams), key: request.headers.authorization, token: request.headers["idempotency-key"], source: request.headers["x-source"] };
+    asked.push(one);
+    const got = url.pathname.startsWith("/v1/catalog")
+      ? { code: "ok", data: url.pathname.endsWith("/capabilities") ? { capabilities: PRICED.map((id) => ({ id, pricing: PRICING })) } : { capability: { id: url.pathname.split("/").at(-1), pricing: PRICING } } }
+      : answer(one, asked);
+    if (got === null) return request.socket.destroy();
+    if (got.location) return response.writeHead(302, { Location: got.location + request.url }).end();
+    response.setHeader("Content-Type", "application/json");
+    response.end(JSON.stringify(got));
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  return { asked, port: server.address().port, paid: () => asked.filter((one) => !/^\/v1\/(catalog|balance|account)/.test(one.path)) };
+}
+
+const LONG = "https://mp.weixin.qq.com/s?__biz=MjM5MjAxNDM4MA==&mid=2667038683&idx=1&sn=0422127e651acd7f6cf6ef7e1cff04bc";
 const SCRIPTS = {
   "comments-sentiment-export": ["comments.mjs", "--platform", "douyin", "--posts", "1234567890"],
   "wechat-history-export": ["export.mjs", "--id", "gh_000000000000", "--name", "test"],
   "wechat-latest-reads": ["latest.mjs", "--ids", "gh_000000000000:test"],
 };
-function ran(name, { balance, plan }) {
-  const dir = mkdtempSync(join(tmpdir(), "zimeiti-"));
-  const work = join(dir, "work");
-  mkdirSync(join(dir, "bin"));
-  mkdirSync(work);
-  const all = () => files(work).sort();
-  const before = all();
-  const cli = join(dir, "bin", "dataxapi");
-  const calls = join(dir, "calls");
-  const said = { "no key": "no API key: set DATAXAPI_API_KEY", offline: "cannot reach the service" }[balance];
-  writeFileSync(cli, [
-    `#!${process.execPath}`,
-    `const { appendFileSync } = require("node:fs");`,
-    `const [what, capability] = process.argv.slice(2);`,
-    `if (what === "show") console.log(JSON.stringify({ capability: { pricing: { price: "0.02", max_charge: "0.02" } } }));`,
-    `if (what === "balance") { ${said ? `console.error(${JSON.stringify(said)}); process.exit(2);` : `console.log("$1.00");`} }`,
-    `if (what === "call") { appendFileSync(${JSON.stringify(calls)}, capability + " "); console.error("Error invalid_params: refused by the test"); process.exit(2); }`,
-  ].join("\n"));
-  chmodSync(cli, 0o755);
-  const [script, ...args] = SCRIPTS[name];
-  const done = spawnSync(process.execPath, [join(ROOT, "skills", name, "scripts", script), ...args, ...(plan ? ["--plan"] : [])], {
-    cwd: work, encoding: "utf8", timeout: 60_000, env: { PATH: `${join(dir, "bin")}:${process.env.PATH}`, HOME: dir },
+const PYTHON = {
+  "account-videos-to-text": ["transcripts.py", "https://www.douyin.com/video/7722296509961620770", "https://www.youtube.com/@NASA"],
+  "watch-competitors-weekly": ["monitor.py", "run", "--list", "watchlist.txt"],
+};
+const EVERY = Object.entries({ ...SCRIPTS, ...PYTHON });
+const folder = () => {
+  const work = mkdtempSync(join(tmpdir(), "zimeiti-"));
+  writeFileSync(join(work, "watchlist.txt"), "[抖音 账号]\nhttps://www.douyin.com/user/MS4wLjABAAAAx\n[TikTok 账号]\n@starbucks\n");
+  return work;
+};
+function run(name, args, { base, key, work = folder() }) {
+  const env = { PATH: process.env.PATH, HOME: work, no_proxy: "*", PYTHONDONTWRITEBYTECODE: "1", PYTHONIOENCODING: "utf-8", DATAXAPI_API_BASE: base, ...(key ? { DATAXAPI_API_KEY: key } : {}) };
+  return new Promise((done) => {
+    const child = spawn(args[0].endsWith(".py") ? "python3" : process.execPath, [join(ROOT, "skills", name, "scripts", args[0]), ...args.slice(1)], { cwd: work, env });
+    let said = "";
+    child.stdout.on("data", (chunk) => (said += chunk));
+    child.stderr.on("data", (chunk) => (said += chunk));
+    child.on("close", (status) => done({ status, said, work, made: files(work).map((file) => file.slice(work.length + 1)).filter((file) => file !== "watchlist.txt") }));
   });
-  return { ...done, calls: existsSync(calls) ? readFileSync(calls, "utf8").trim().split(" ") : [], made: all().filter((file) => !before.includes(file)) };
 }
+const quote = (args) => (args[0] === "monitor.py" ? args.map((x) => (x === "run" ? "plan" : x)) : [...args, "--plan"]);
+const each = (list, act) => Promise.all(list.map(([name, args]) => act(name, args)));
 
-test("没有 Key：说清怎么开始，不调接口、不写文件", () => {
-  assert.deepEqual(SKILLS.filter((name) => existsSync(join(ROOT, "skills", name, "scripts"))).sort(), [...Object.keys(SCRIPTS), ...Object.keys(PYTHON)].sort());
-  for (const name of Object.keys(SCRIPTS)) {
-    for (const plan of [true, false]) {
-      const got = ran(name, { balance: "no key", plan });
-      assert.equal(got.status, plan ? 0 : 2, `${name}: ${got.stderr}`);
-      assert.match(got.stdout, /\$0\.\d+/, `${name} 没有价格`);
-      assert.match(got.stdout, /没有扣费/, name);
-      assert.match(got.stdout, /npx dataxapi login/, name);
-      assert.match(got.stdout, new RegExp(`https://dataxapi\\.com/zh/signin/\\?ref=skill\\.${name}\\n`), name);
-      const example = got.stdout.match(/zimeiti-skills\/blob\/main\/(examples\/\S+)/)?.[1];
-      assert.ok(example && existsSync(join(ROOT, example)), `${name} 的样例不存在：${example}`);
-      assert.deepEqual(got.calls, [], name);
-      assert.deepEqual(got.made, [], name);
+test("技能不下载也不启动别的程序，三份公用部分一样", () => {
+  assert.deepEqual(SKILLS.filter((name) => existsSync(join(ROOT, "skills", name, "scripts"))).sort(), EVERY.map(([name]) => name).sort());
+  const shared = Object.keys(SCRIPTS).map((name) => readFileSync(join(ROOT, "skills", name, "scripts", "dataxapi.mjs"), "utf8"));
+  assert.ok(shared.every((text) => text === shared[0]));
+  for (const name of SKILLS) {
+    for (const file of files(join(ROOT, "skills", name))) {
+      const text = readFileSync(file, "utf8");
+      if (/\.mjs$/.test(file)) assert.doesNotMatch(text, /child_process/, file);
+      if (/SKILL\.md$/.test(file)) assert.doesNotMatch(text, /npx|Bearer/, file);
     }
   }
 });
 
-test("有 Key，或者没连上：照常去取数，不讲怎么注册", () => {
-  for (const name of Object.keys(SCRIPTS)) {
-    for (const balance of ["key", "offline"]) {
-      const got = ran(name, { balance, plan: false });
-      assert.ok(got.calls.length > 0, `${name}（${balance}）没有调接口：${got.stdout}${got.stderr}`);
-      assert.doesNotMatch(got.stdout, /还没有接上 DataXAPI/, name);
-    }
-  }
-});
-
-// The two tools in Python read prices themselves: a stand-in service that knows only the price list writes down what it is asked.
-test("Python 的两个：没有 Key 也能报价，写着怎么拿 Key，只读价格", async () => {
-  const pricing = { price: "0.02", max_charge: "0.02", per_minute: "0.0038" };
-  const asked = [];
-  const server = createServer((request, response) => {
-    asked.push(request.url);
-    const one = request.url.match(/^\/v1\/catalog\/capabilities\/([\w.]+)$/)?.[1];
-    const ids = ["xiaohongshu.notes.search", "xiaohongshu.users.notes.list", "xiaohongshu.notes.get", "xiaohongshu.users.search", "xiaohongshu.users.get", "douyin.users.videos.list", "douyin.videos.search", "douyin.videos.get", "douyin.videos.metrics", "douyin.users.search", "douyin.users.get", "wechat.posts.search", "wechat.accounts.search", "wechat_mp.accounts.articles.list", "wechat_mp.articles.get", "wechat_mp.articles.metrics"];
-    response.setHeader("Content-Type", "application/json");
-    response.end(JSON.stringify({ code: "ok", data: one ? { capability: { id: one, pricing } } : { capabilities: ids.map((id) => ({ id, pricing })) } }));
+test("没有 Key：报价、写明怎么拿 Key，只读价格，不写文件", async (t) => {
+  const fake = await service(t);
+  const base = `http://127.0.0.1:${fake.port}`;
+  await each(EVERY, async (name, args) => {
+    const got = await run(name, quote(args), { base });
+    assert.equal(got.status, 0, `${name}: ${got.said}`);
+    assert.match(got.said, /最多.*\$0\.\d/, name);
+    assert.match(got.said, new RegExp(`https://dataxapi\\.com/zh/signin/\\?ref=skill\\.${name}\\s`), name);
+    if (name !== "watch-competitors-weekly") assert.deepEqual(got.made, [], name); // 它的历史记录就在名单旁边的 data/
   });
-  await new Promise((done) => server.listen(0, "127.0.0.1", done));
-  try {
-    for (const [name, [script, ...args]] of Object.entries(PYTHON)) {
-      const work = mkdtempSync(join(tmpdir(), "zimeiti-"));
-      writeFileSync(join(work, "watchlist.txt"), "[抖音 账号]\nhttps://www.douyin.com/user/MS4wLjABAAAAx\n");
-      const env = { PATH: process.env.PATH, HOME: work, no_proxy: "127.0.0.1", PYTHONDONTWRITEBYTECODE: "1", PYTHONIOENCODING: "utf-8", DATAXAPI_API_BASE: `http://127.0.0.1:${server.address().port}` };
-      const got = await new Promise((done) => {
-        const child = spawn("python3", [join(ROOT, "skills", name, "scripts", script), ...args], { cwd: work, env });
-        let said = "";
-        child.stdout.on("data", (chunk) => (said += chunk));
-        child.stderr.on("data", (chunk) => (said += chunk));
-        child.on("close", (status) => done({ status, said }));
-      });
-      assert.equal(got.status, 0, `${name}: ${got.said}`);
-      assert.match(got.said, /最多.*\$0\.0/, name);
-      assert.match(got.said, new RegExp(`https://dataxapi\\.com/zh/signin/\\?ref=skill\\.${name}`), name);
-    }
-    assert.ok(asked.length > 0 && asked.every((url) => url.startsWith("/v1/catalog")), asked.join("\n"));
-  } finally {
-    server.close();
+  await each(Object.entries(SCRIPTS), async (name, args) => {
+    const got = await run(name, args, { base });
+    assert.equal(got.status, 2, `${name}: ${got.said}`);
+    assert.match(got.said, /没有扣费/, name);
+    const example = got.said.match(/zimeiti-skills\/blob\/main\/(examples\/\S+)/)?.[1];
+    assert.ok(example && existsSync(join(ROOT, example)), `${name} 的样例不存在：${example}`);
+    assert.deepEqual(got.made, [], name);
+  });
+  assert.ok(fake.asked.length > 0);
+  assert.deepEqual(fake.paid(), []);
+});
+
+test("有 Key 只报价：不问收费接口", async (t) => {
+  const fake = await service(t, () => ({ code: "ok", data: { balance: "1" } })); // 盯同行报价时顺带读一次余额，不花钱
+  await each([...EVERY, ["wechat-history-export", ["export.mjs", "--name", "test"]], ["wechat-latest-reads", ["latest.mjs", "--names", "test", "--urls", LONG]]], async (name, args) => {
+    const got = await run(name, quote(args), { base: `http://localhost:${fake.port}`, key: "secret" });
+    assert.equal(got.status, 0, `${name}: ${got.said}`);
+    assert.match(got.said, /最多.*\$0\.\d/, name);
+  });
+  assert.deepEqual(fake.paid(), []);
+});
+
+test("地址指到别处：直接停下，不发 Key", async (t) => {
+  const fake = await service(t);
+  for (const base of [`http://0.0.0.0:${fake.port}`, "https://api.dataxapi.com.example.com", `https://api.dataxapi.com@127.0.0.1:${fake.port}`]) {
+    await each(EVERY, async (name, args) => {
+      const got = await run(name, args, { base, key: "secret" });
+      assert.notEqual(got.status, 0, `${name} ${base}: ${got.said}`);
+      assert.doesNotMatch(got.said, /secret/, name);
+    });
   }
+  assert.deepEqual(fake.asked.filter((one) => one.key), []);
+});
+
+test("跳转到别的域名：不跟过去，那边收不到 Key", async (t) => {
+  const other = await service(t);
+  const fake = await service(t, () => ({ location: `http://localhost:${other.port}` }));
+  await each(EVERY, (name, args) => run(name, args, { base: `http://127.0.0.1:${fake.port}`, key: "secret" }));
+  for (const [name] of EVERY) assert.ok(fake.asked.some((one) => one.key === "Bearer secret" && one.source === `skill.${name}`), name);
+  assert.deepEqual(other.asked, []);
+});
+
+const ok = (data, more = {}) => ({ code: "ok", data, meta: { billing: { amount: "0.02" } }, ...more });
+const article = (n) => ({ id: `a${n}`, title: `第 ${n} 篇`, text: "", published_at: new Date(Date.now() - n * 36e5).toISOString(), url: LONG.replace("2667038683", String(n)), ext: { position: 1 }, author: { id: "gh_000000000000", name: "test" } });
+
+test("导评论：照旧出表；失败的写明扣没扣费", async (t) => {
+  const comment = (id, more) => ({ id, text: "好看, 想买", author: { name: "甲" }, metrics: { likes: 3, comments: 1 }, post_id: "1234567890", ...more });
+  const fake = await service(t, ({ path, params }) => {
+    if (path.endsWith("/replies/list")) return params.id === "c1" ? ok({ items: [comment("r1")] }) : { code: "not_found", message_zh: "没有这条评论", charged: true, amount: "0.02", retry: "no" };
+    return params.cursor ? ok({ items: [comment("c2")] }, { page: { has_more: false } }) : ok({ items: [comment("c1")] }, { page: { has_more: true, next_cursor: "p2" } });
+  });
+  const got = await run("comments-sentiment-export", [...SCRIPTS["comments-sentiment-export"], "--out", "c.csv"], { base: `http://127.0.0.1:${fake.port}`, key: "secret" });
+  assert.equal(got.status, 0, got.said);
+  assert.match(got.said, /评论 2 条、回复 1 条/);
+  assert.match(got.said, /本次花费 \$0\.08。/);
+  assert.match(got.said, /没有这条评论（扣了 \$0\.02）/);
+  const lines = readFileSync(join(got.work, "c.csv"), "utf8").split("\n");
+  assert.equal(lines[0], "\ufeffpost,level,comment_id,parent_id,author,text,likes,replies,published_at,ip_location");
+  assert.equal(lines.length, 4);
+  assert.match(lines[1], /^1234567890,评论,c1,,甲,"好看, 想买",3,1/);
+});
+
+test("导公众号：断了用同一个编号接着翻，不多扣，也不重复写", async (t) => {
+  let down = true;
+  const fake = await service(t, ({ path, params, token }) => {
+    if (path === "/v1/calls") return down ? null : { code: "ok", data: { charged: "0.02" } };
+    if (path === "/v1/wechat/accounts/search") return ok({ items: [{ id: "gh_000000000000", name: "test" }, { id: "gh_1", name: "test 2" }] });
+    if (!params.cursor) return ok({ items: [article(1), article(2)] }, { page: { has_more: true, next_cursor: "p2", cursor_expires_at: new Date(Date.now() + 36e5).toISOString() } });
+    return down ? null : ok({ items: [article(2), article(3)] }, { page: { has_more: false }, meta: { billing: { amount: "0" }, replayed: true } });
+  });
+  const base = `http://127.0.0.1:${fake.port}`;
+  const first = await run("wechat-history-export", ["export.mjs", "--name", "test"], { base, key: "secret" });
+  assert.match(first.said, /原始 ID gh_000000000000/);
+  assert.match(first.said, /第 2 页没取到：没等到完整的回答（扣没扣费没查到/);
+  down = false;
+  const again = await run("wechat-history-export", ["export.mjs", "--name", "test", "--continue"], { base, key: "secret", work: first.work });
+  assert.equal(again.status, 0, again.said);
+  assert.match(again.said, /表里共 3 篇/);
+  assert.match(again.said, /本次花费 \$0\.02。/);
+  const tokens = fake.asked.filter((one) => one.params.cursor === "p2").map((one) => one.token);
+  assert.equal(tokens.length, 4);
+  assert.equal(new Set(tokens).size, 1);
+  assert.equal(fake.asked.filter((one) => one.path === "/v1/wechat/accounts/search").length, 1);
+  const done = await run("wechat-history-export", ["export.mjs", "--name", "test", "--continue"], { base, key: "secret", work: first.work });
+  assert.match(done.said, /已经翻到头了/);
+});
+
+test("公众号阅读数：按名字、按文章链接，短链接先换成长的", async (t) => {
+  const fake = await service(t, ({ path, params }) => {
+    if (path === "/v1/wechat/accounts/search") return ok({ items: [{ id: "gh_000000000000", name: "test" }] });
+    if (path.endsWith("/articles/list")) return ok({ items: [article(1), article(500)] });
+    if (path.endsWith("/articles/get")) return ok({ item: params.url.endsWith("good") ? article(3) : { ...article(4), url: params.url } });
+    return ok({ item: { metrics: { views: 100, likes: 2 }, ext: { recommends: 5 } } });
+  });
+  const got = await run("wechat-latest-reads", ["latest.mjs", "--names", "test", "--urls", `${LONG},https://mp.weixin.qq.com/s/good,https://mp.weixin.qq.com/s/bad`, "--out", "r.csv"], { base: `http://127.0.0.1:${fake.port}`, key: "secret" });
+  assert.equal(got.status, 0, got.said);
+  assert.match(got.said, /1 个号，3 篇文章。本次花费 \$0\.14。/);
+  assert.match(got.said, /《第 4 篇》没换到长链接.*--ids gh_000000000000/);
+  const lines = readFileSync(join(got.work, "r.csv"), "utf8").split("\n");
+  assert.equal(lines[0], "\ufeffaccount,account_id,published_at,position,title,views,likes,recommends,shares,favorites,comments,url");
+  assert.equal(lines.length, 4);
+  assert.match(lines[1], /^test,gh_000000000000,.*,第 1 篇,100,2,5,/);
+});
+
+test("过了上限不跑；余额不够马上停", async (t) => {
+  const fake = await service(t, () => ({ code: "insufficient_balance", message_zh: "余额不够", charged: false, retry: "after_fix", top_up_url: "https://example.com/top-up" }));
+  const base = `http://127.0.0.1:${fake.port}`;
+  await each(Object.entries(SCRIPTS), async (name, args) => {
+    const got = await run(name, [...args, "--max-spend", "0.01"], { base, key: "secret" });
+    assert.equal(got.status, 2, `${name}: ${got.said}`);
+  });
+  assert.deepEqual(fake.paid(), []);
+  await each(Object.entries(SCRIPTS), async (name, args) => assert.match((await run(name, args, { base, key: "secret" })).said, /余额不够 https:\/\/example\.com\/top-up（没扣费）/, name));
+  assert.equal(fake.paid().length, 3);
 });

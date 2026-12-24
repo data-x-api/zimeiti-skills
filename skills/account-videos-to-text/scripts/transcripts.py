@@ -8,7 +8,7 @@ Bulk video transcripts: one Markdown per video and one table, from a list of lin
     python3 transcripts.py --en --creator https://www.tiktok.com/@nasa --latest 10
 
 小红书、B 站、抖音、快手、视频号、TikTok、YouTube。断了用同一条命令再跑，取过的不再花钱。
-Key 放环境变量 DATAXAPI_API_KEY，或 .env；用 npx dataxapi login 登录过的，不用再填。
+Key 自己填进 .env，或放环境变量 DATAXAPI_API_KEY；以前用 DataXAPI 命令行登录过的也认。
 """
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import unquote, urlencode
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 # 加一个平台，只加这样一段。speech 为真的按分钟识别语音，长视频先回一个凭证；为假的取平台自己的字幕，稿子里不带标题，所以多查一次详情。
 # video、creator 从链接里认出编号；list_url 为真的，作品列表直接收短链接。
@@ -79,6 +79,7 @@ PLATFORMS = {
     },
 }
 BASE = os.environ.get("DATAXAPI_API_BASE", "https://api.dataxapi.com").rstrip("/") + "/v1/"
+OURS = re.compile(r"(?:https://api\.dataxapi\.com|http://(?:127\.0\.0\.1|localhost)(?::\d+)?)/v1/")  # Key 只发给这里；本机地址是测试用的
 SOURCE = "skill.account-videos-to-text"
 HERE = Path(__file__).resolve().parent
 KEEP = 23 * 3600  # 同一个请求编号 24 小时内重发不会扣第二次；留一小时余量
@@ -100,6 +101,10 @@ class Stop(Exception):
 
 class Later(Exception):
     """这一条这次没取到，再跑一次会补。"""
+
+
+class Unasked(Exception):
+    """只报价的时候，碰到要花钱才知道的事。"""
 
 
 class OverCap(Exception):
@@ -179,12 +184,22 @@ class Store:
             self.db.execute("update asked set request=? where request=?", (f"old {uuid.uuid4()}", request))
 
 
+class Stay(HTTPRedirectHandler):
+    """不跟跳转：urllib 会带着 Key 跳到别的域名去。"""
+
+    def redirect_request(self, *_):
+        return None
+
+
+OPENER = build_opener(Stay)
+
+
 def http(path, key=None, headers=None, timeout=180):
     """一次请求。回答不完整、断线都当成没有回答。"""
     ask = Request(BASE + path, headers={"User-Agent": SOURCE, "X-Source": SOURCE, **({"Authorization": f"Bearer {key}"} if key else {}), **(headers or {})})
     try:
         try:
-            with urlopen(ask, timeout=timeout) as reply:
+            with OPENER.open(ask, timeout=timeout) as reply:
                 got = json.load(reply)
         except HTTPError as error:
             with error:
@@ -195,8 +210,8 @@ def http(path, key=None, headers=None, timeout=180):
 
 
 class Api:
-    def __init__(self, key, store):
-        self.key, self.store, self.prices, self.spent, self.silent = key, store, {}, Decimal(0), 0
+    def __init__(self, key, store, quoting=False):
+        self.key, self.store, self.prices, self.spent, self.silent, self.quoting = key, store, {}, Decimal(0), 0, quoting
 
     def price(self, endpoint):
         if endpoint not in self.prices:
@@ -217,9 +232,11 @@ class Api:
     def ask(self, endpoint, params, price=None, keep=lambda answer: True):
         """问一次，返回回答。问过的直接从本地读；keep 说不存的（还在识别）下次重新问。"""
         request = json.dumps([endpoint, params], sort_keys=True)
-        saved = self.store.answer(request)
+        saved = self.store and self.store.answer(request)
         if saved:
             return saved
+        if self.quoting:
+            raise Unasked(endpoint)
         price = self.price(endpoint)["max_charge"] if price is None else price
         tries = limited = 0
         while True:
@@ -629,7 +646,8 @@ def estimate(api, video, captions):
     return rate["max_charge"], False
 
 
-def quote(api, videos, captions, cap, already):
+def quote(api, videos, captions, cap, already, pages=()):
+    """pages：还没列过作品的主页，每个 (列一页多少, 先查是谁多少)。"""
     todo = [v for v in videos if v["status"] == "todo"]
     total, unsure = Decimal(0), 0
     print(say(f"\n一共 {len(videos)} 条视频：", f"\n{len(videos)} videos:"))
@@ -643,18 +661,19 @@ def quote(api, videos, captions, cap, already):
             how = say(f"字幕每条 {usd(rate['price'])}，单条链接查标题另加 {usd(api.price(p['detail'])['price'])}", f"captions {usd(rate['price'])} a video; a single link costs {usd(api.price(p['detail'])['price'])} more for its title and length")
         print(say(f"  {label(platform)} {len(mine)} 条，最多 {usd(sum(c for c, _ in mine))}（{how}）", f"  {label(platform)}: {len(mine)}, at most {usd(sum(c for c, _ in mine))} ({how})"))
         total, unsure = total + sum(c for c, _ in mine), unsure + unknown
-    print(say(f"最多 {usd(total)}", f"At most {usd(total)}") + (say(f"，其中 {unsure} 条还不知道多长，按 5 分钟以内算；更长的按实际分钟数", f"; {unsure} of unknown length counted as 5 minutes or less, longer ones cost by the minute") if unsure else "")
+    print(say(f"最多 {usd(total)}", f"At most {usd(total)}")
+          + (say("，另加列作品，每页 ", ", plus listing the videos, a page at ") + say("、", ", ").join(dict.fromkeys(usd(page) for page, _ in pages)) if pages else "") + (say(f"，其中 {unsure} 条多长要跑起来才知道，先按 5 分钟以内算，更长的按实际分钟数", f"; the length of {unsure} is only known once it runs: counted as 5 minutes or less, longer ones cost by the minute") if unsure else "")
           + say(f"。上限 {usd(cap)}，这个文件夹已经花了 {usd(already)}。", f". Limit {usd(cap)}, {usd(already)} already spent in this folder."))
     # 每次开口前先占住这一次的最高价，所以上限要比总价多留一条的余地
     room = max((api.price(f"{v['platform']}.videos.transcript.get")["max_charge"] for v in todo if total), default=Decimal(0))
-    need = (total + already + room).quantize(Decimal("0.01"), "ROUND_CEILING")
+    need = (total + already + room + sum(page + who for page, who in pages)).quantize(Decimal("0.01"), "ROUND_CEILING")
     if need > cap:
         print(say(f"上限可能不够全部转完：能转几条是几条，剩下的写明。要一次转完，加 --max-spend {need}",
                   f"The limit may not cover all of them: it does as many as it can and names the rest. To do all, add --max-spend {need}"))
 
 
 def find_key():
-    """Key 依次找：环境变量、当前目录和本脚本目录的 .env、npx dataxapi login 存下的那一把。只发给 DataXAPI，不打印。"""
+    """Key 依次找：环境变量、当前目录和本脚本目录的 .env、以前用 DataXAPI 命令行登录时存下的那一把。只发给 DataXAPI，不打印。"""
     if os.environ.get("DATAXAPI_API_KEY", "").strip():
         return os.environ["DATAXAPI_API_KEY"].strip()
     for file in (Path(".env"), HERE / ".env"):
@@ -698,46 +717,56 @@ def main():
     if not links and not args.creator:
         parser.error(say("给几条视频链接，或 --creator 加主页链接", "give some video links, or --creator with a page link"))
 
+    if not OURS.fullmatch(BASE):
+        sys.exit(say(f"DATAXAPI_API_BASE 指到了 {BASE[:-4]}。Key 只发给 https://api.dataxapi.com，去掉这个环境变量再跑。",
+                     f"DATAXAPI_API_BASE points to {BASE[:-4]}. The key only goes to https://api.dataxapi.com: unset it and run again."))
     key = find_key()
+    quoting = args.plan or not key  # 只报价：只读价格和这个文件夹里已经取过的，不发收费请求
     videos, creators = videos_from(links)
     guess = [read_link((URL.findall(link) or [link.strip()])[0]) for link in args.creator]
     listing = {c[0] for c in creators} | {g[0] for g in guess if g}
-    halted = None
+    halted, store, pages = None, None, []
     try:
-        if not key:
-            api = Api("", None)
-            api.read_prices({v["platform"] for v in videos if v["status"] == "todo"} | listing, listing)
-            creators += [(g[0], g[2], link) for g, link in zip(guess, args.creator) if g]
-            print(say("没有 Key，只报价，不花钱。", "No key: quote only, nothing is spent."))
-            for at, (platform, _, url) in enumerate(creators):
-                page = usd(api.price(PLATFORMS[platform]["list"])["price"])
-                print(say(f"  主页 {url}：列作品每页 {page}，再加最近 {args.latest} 条的转写", f"  Page {url}: {page} for each page of the list, plus its latest {args.latest} videos"))
-                videos += [blank(platform, "", {"id": f"?{at}-{n}"}, listed=True) for n in range(args.latest)]
-            quote(api, videos, args.captions, args.max_spend, Decimal(0))
-            print(say(f"领 Key，免费试用最多 333 次，不用绑卡：{sign_up}\n填进 .env 的 DATAXAPI_API_KEY= 后面（或运行 npx dataxapi login，在浏览器里点同意），再跑同一条命令。",
-                      f"Get a key, free trial of up to 333 calls, no card: {sign_up}\nPut it in .env after DATAXAPI_API_KEY= (or run npx dataxapi login and approve it in the browser), then run the same command."))
-            return 0
-        store = Store(args.out, args.max_spend)
-        api = Api(key, store)
+        if not quoting or (args.out / ".progress.sqlite3").exists():
+            store = Store(args.out, args.max_spend)
+        api = Api(key, store, quoting)
         api.read_prices({v["platform"] for v in videos if v["status"] == "todo"} | listing, listing)
-        if args.refresh:
+        if not key:
+            print(say("没有 Key，只报价，不花钱。", "No key: quote only, nothing is spent."))
+        if args.refresh and store:
+            if quoting:
+                store.db.execute("begin")  # 报价不改记录：不提交，退出就作废
             lists = {p["list"] for p in PLATFORMS.values()}
             for request, answer, sent in store.db.execute("select request, answer, sent from asked where request like '[%'").fetchall():
                 if json.loads(request)[0] in lists or (json.loads(answer)["code"] != "ok" if answer else time.time() - sent > KEEP):
                     store.forget(request)
         for link in [*args.creator, *creators]:
+            url = link if isinstance(link, str) else link[2] or ":".join((link[0], *link[1].values()))
             try:
                 who = creator_of(api, link) if isinstance(link, str) else link
                 known = {(v["platform"], v["id"]) for v in videos}
                 videos += [v for v in list_creator(api, *who, args.latest) if (v["platform"], v["id"]) not in known]
+            except Unasked:
+                platform, kind, _, url = read_link((URL.findall(link) or [link.strip()])[0]) if isinstance(link, str) else (link[0], "creator", None, url)
+                url = url or link
+                p = PLATFORMS[platform]
+                page = api.price(p["list"])["max_charge"]
+                find = Decimal(0) if kind == "creator" else page if kind == "short" and p.get("list_url") else api.price(p["detail"])["max_charge"]
+                pages.append((page, find))
+                print(say(f"{label(platform)} · {url}：列作品每页 {usd(page)}" + (f"，先查是谁 {usd(find)}" if find else "") + f"，再转最近 {args.latest} 条",
+                          f"{label(platform)} · {url}: {usd(page)} for each page of the list" + (f", {usd(find)} to find whose it is" if find else "") + f", then the latest {args.latest} videos"))
+                videos += [blank(platform, "", {"id": f"?{len(pages)}-{n}"}, listed=True) for n in range(args.latest)]
             except (Later, OverCap) as error:
                 why = str(error) if isinstance(error, Later) else say("到上限了", "spending limit reached")
-                url = link if isinstance(link, str) else link[2] or ":".join((link[0], *link[1].values()))
                 videos.append(blank(None, url, status="later", why=say("作品列表没取到：", "could not list the videos: ") + why))
                 print(f"{url}: {why}")
-        quote(api, videos, args.captions, args.max_spend, store.total(settled=True))
+        quote(api, videos, args.captions, args.max_spend, store.total(settled=True) if store else Decimal(0), pages)
+        if not key:
+            print(say(f"领 Key，免费试用最多 333 次，不用绑卡：{sign_up}\n自己填进 .env 的 DATAXAPI_API_KEY= 后面，再跑同一条命令。",
+                      f"Get a key, free trial of up to 333 calls, no card: {sign_up}\nPut it in .env after DATAXAPI_API_KEY= yourself, then run the same command."))
+            return 0
         if args.plan:
-            print(say("以上是报价，还没转。去掉 --plan 再跑就开始。", "This is the quote; nothing was transcribed. Run it again without --plan to start."))
+            print(say("以上是报价，还没转，没花钱。去掉 --plan 再跑就开始。", "This is the quote: nothing was transcribed, nothing spent. Run it again without --plan to start."))
             return 0
         print()
         halted = run(api, videos, args.captions, args.parallel, lambda: save(videos, args.out, args.srt))
@@ -745,7 +774,7 @@ def main():
         halted = str(error)
     except KeyboardInterrupt:
         halted = say("中途被停了", "it was interrupted")
-    if not key:
+    if quoting:
         print(halted, file=sys.stderr)
         return 1
     save(videos, args.out, args.srt)
