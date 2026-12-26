@@ -1,11 +1,19 @@
 ---
 name: watch-competitors-weekly
-version: 1.0.9
+version: 1.0.10
 description: "每天盯同行：小红书、抖音、公众号、视频号、B 站、快手、微博、TikTok、Instagram、YouTube、X（推特）上的对标账号、关键词和单条作品，谁发了新的、哪条涨得快、谁改了标题，写成一份中文或英文日报，也能推到飞书、企业微信、钉钉、Slack、Discord。没有变化也写清查了哪些、哪里没查完。用户说“盯同行”“每天帮我看看这几个号发了什么”“盯一下这几个对标账号”“同行监控”“竞品监控”“竞品日报”“竞品周报”“看看对手最近发了啥”“这个词下面有没有新笔记”“盯 TikTok 对手”“看看这几个 Instagram、YouTube、推特账号发了什么”时使用。记录存在本地，下次自动对比。先报价再跑，每次和每月都有上限。按次付费，失败不收费。 Watch competitors every day on TikTok, Instagram, YouTube, X (Twitter), Xiaohongshu (RedNote), Douyin, WeChat Official Accounts and Channels, Bilibili, Kuaishou and Weibo: accounts, keywords and single posts; what is new, what is growing fast, whose title changed, in a daily report in English or Chinese that can be posted to Slack, Discord, Feishu, WeCom or DingTalk. Use when the user says watch my competitors, what did these accounts post today, competitor monitoring, competitor daily or weekly report, track these accounts, TikTok competitor tracking, watch these Instagram, YouTube or X accounts, what did my competitors post on Twitter. History stays on the user's computer. Failed calls are not charged."
-metadata: {"openclaw":{"primaryEnv":"DATAXAPI_API_KEY","envVars":[{"name":"DATAXAPI_API_KEY","required":false,"description":"DataXAPI API key. Needed to make calls; quoting works without it."}],"requires":{"anyBins":["python3","py"]},"homepage":"https://dataxapi.com/zh/?ref=skill.watch-competitors-weekly"}}
+metadata: {"openclaw":{"primaryEnv":"DATAXAPI_API_KEY","envVars":[{"name":"DATAXAPI_API_KEY","required":false,"description":"DataXAPI API key. Needed to make calls; quoting works without it."},{"name":"DATAXAPI_CONFIG","required":false,"description":"Optional local path to the DataXAPI CLI configuration file."},{"name":"FEISHU_WEBHOOK","required":false,"description":"Optional notification setting. Use only after approval of the destination and report contents."},{"name":"WECOM_WEBHOOK","required":false,"description":"Optional notification setting. Use only after approval of the destination and report contents."},{"name":"DINGTALK_WEBHOOK","required":false,"description":"Optional notification setting. Use only after approval of the destination and report contents."},{"name":"SLACK_WEBHOOK","required":false,"description":"Optional notification setting. Use only after approval of the destination and report contents."},{"name":"DISCORD_WEBHOOK","required":false,"description":"Optional notification setting. Use only after approval of the destination and report contents."},{"name":"FEISHU_SECRET","required":false,"description":"Optional notification setting. Use only after approval of the destination and report contents."},{"name":"DINGTALK_SECRET","required":false,"description":"Optional notification setting. Use only after approval of the destination and report contents."}],"requires":{"anyBins":["python3","py"]},"homepage":"https://dataxapi.com/zh/?ref=skill.watch-competitors-weekly"}}
 ---
 
 # 每天盯同行 · Watch competitors daily · DataXAPI
+
+## 运行前确认权限和费用
+
+只用本地 Python 脚本。先核准名单、频率、保存位置、每次和每月预算。默认每次最多 $0.50、每月最多 $10，实际以上线前的免费 plan 报价和名单设置为准。只同意试跑一次不代表同意定时运行。名单、推送目标或预算变化时重新确认，未同意就只报价。
+
+脚本读取名单和同目录的 .env，在本地写 SQLite 记录与日报。账号、关键词或作品编号和技能来源标记会发给 https://api.dataxapi.com 。只有用户同意把日报发给指定接收方，才允许使用相应的群机器人地址。运行前确认环境和 .env 中没有多余的推送目标，不展示地址或密钥。要求停止时停掉已安排的任务，不再发请求或补推。已提交的请求仍可能计费。
+
+认证只用 DATAXAPI_API_KEY、下文所述本地 .env 或命令行配置（DATAXAPI_CONFIG 指定的路径，默认 ~/.config/dataxapi/config.json）。Key 只用于向 DataXAPI 认证，不进入对话或报告。
 
 一份名单，写上要盯的账号、关键词、作品，每天跑一次。日报里写：谁发了新的、哪条从多少涨到多少、谁改了标题、哪里没查完。
 
