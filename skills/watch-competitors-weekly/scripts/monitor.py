@@ -1478,7 +1478,7 @@ def load_env(path):
             name, equals, value = line.strip().removeprefix("export ").partition("=")
             if equals and not name.startswith("#") and value.strip():
                 os.environ.setdefault(name.strip(), value.strip().strip("'\""))
-    if not os.environ.get("DATAXAPI_API_KEY"):  # 用 npx dataxapi login 登录过的，Key 存在这个文件里
+    if not os.environ.get("DATAXAPI_API_KEY"):  # 已用 DataXAPI CLI 登录时，从用户配置读取已保存的 Key
         try:
             login = Path(os.environ.get("DATAXAPI_CONFIG") or Path.home() / ".config" / "dataxapi" / "config.json")
             os.environ["DATAXAPI_API_KEY"] = str(json.loads(login.read_text(encoding="utf-8")).get("api_key") or "")
